@@ -511,7 +511,7 @@ def _refresh_latest_proxies_file():
 
 
 CUSTOM_FONT_FILE = 'arial.ttf'
-CURRENT_VERSION = "9.16"
+CURRENT_VERSION = "9.17"
 SUPPORTED_PROTOCOLS = ['vless', 'vmess', 'trojan', 'ss', 'hysteria2', 'wireguard', 'telegram proxy']
 PROTOCOL_NAMES = {
     'vless': 'VLESS', 'vmess': 'VMess', 'trojan': 'Trojan',
@@ -2500,6 +2500,45 @@ def register_bot_handlers():
 # =================================================================================
 # بخش طراحی لایه‌های پنل مدیریت
 # =================================================================================
+
+async def get_sub_stats_layout():
+    try:
+        import userbot_store
+        userbot_store.init()
+        sc = userbot_store.sub_stats("config")
+        sp = userbot_store.sub_stats("proxy")
+    except Exception as e:
+        logging.warning("sub_stats layout: %s", e)
+        sc = {"today": 0, "total": 0, "unique_ip_today": 0, "by_hour_today": {}, "last_7_days": []}
+        sp = dict(sc)
+    def _hour_bar(hours):
+        if not hours:
+            return "(no data)"
+        parts = [f"{h:02d}h:{int(hours.get(h,0))}" for h in range(24) if int(hours.get(h,0) or 0)]
+        return " · ".join(parts[:14]) or "(no data)"
+    def _days(rows):
+        if not rows:
+            return "(no data)"
+        return "\n".join(f"• `{d}` → **{n}**" for d, n in rows)
+    secret = os.environ.get("WEB_SECRET_PATH", "phoenix")
+    text = (
+        "📈 **آمار سابسکریپشن (پیشرفته)**\n\n"
+        f"🔗 Configs: `/{secret}/latest_configs.txt`\n"
+        f"📅 امروز: **{sc.get('today',0)}** · کل: **{sc.get('total',0)}** · IP یکتا امروز: **{sc.get('unique_ip_today',0)}**\n"
+        f"🕒 ساعتی امروز: `{_hour_bar(sc.get('by_hour_today') or {})}`\n"
+        f"🗓 ۷ روز اخیر:\n{_days(sc.get('last_7_days') or [])}\n\n"
+        f"🔗 Proxies: `/{secret}/latest_proxies.txt`\n"
+        f"📅 امروز: **{sp.get('today',0)}** · کل: **{sp.get('total',0)}** · IP یکتا: **{sp.get('unique_ip_today',0)}**\n"
+        f"🕒 ساعتی: `{_hour_bar(sp.get('by_hour_today') or {})}`\n"
+        f"🗓 ۷ روز:\n{_days(sp.get('last_7_days') or [])}\n\n"
+        "_با هر رفرش کلاینت روی لینک ساب، یک hit ثبت می‌شود._"
+    )
+    buttons = [
+        [Button.inline("🔄 تازه‌سازی", "sub_stats_menu")],
+        [Button.inline(get_text("button_back_main", "fa"), "main_menu")],
+    ]
+    return text, buttons
+
 async def get_main_panel_layout():
     bot_is_on = get_setting('bot_status', 'on') == 'on'
     if not bot_is_on: status_text = get_text('status_inactive', 'fa')
@@ -2535,6 +2574,7 @@ async def get_system_menu_layout():
                [Button.inline("🔑 مدیریت نشست", "session_management"), Button.inline("♻️ ریستارت ربات", "ask_restart_bot")],
                [Button.inline("🤖 ربات سوم (کاربری)", "userbot_panel")],
                [Button.inline("🚀 آپدیت خودکار", "auto_update_menu")],
+               [Button.inline("📈 آمار ساب", "sub_stats_menu")],
                [Button.inline(get_text('button_back_main', 'fa'), "main_menu")]]
     return text, buttons
 
@@ -5492,6 +5532,17 @@ async def clear_log_file():
 # Simple HTTP server to serve TXT backup files on Railway domain
 # =================================================================================
 async def handle_latest_configs(request):
+    try:
+        import userbot_store
+        userbot_store.init()
+        ip = request.headers.get('X-Forwarded-For', request.remote or '')
+        if ip and ',' in ip:
+            ip = ip.split(',')[0].strip()
+        ua = request.headers.get('User-Agent', '') or ''
+        userbot_store.record_sub_hit('config', ip=ip, ua=ua)
+    except Exception as _e:
+        logging.debug('sub hit config: %s', _e)
+
     path = _backup_file_path(TXT_CONFIG_BACKUP_FILE)
     if not os.path.exists(path):
         path = TXT_CONFIG_BACKUP_FILE
@@ -5504,6 +5555,17 @@ async def handle_latest_configs(request):
     })
 
 async def handle_latest_proxies(request):
+    try:
+        import userbot_store
+        userbot_store.init()
+        ip = request.headers.get('X-Forwarded-For', request.remote or '')
+        if ip and ',' in ip:
+            ip = ip.split(',')[0].strip()
+        ua = request.headers.get('User-Agent', '') or ''
+        userbot_store.record_sub_hit('proxy', ip=ip, ua=ua)
+    except Exception as _e:
+        logging.debug('sub hit proxy: %s', _e)
+
     path = _backup_file_path(TXT_PROXY_BACKUP_FILE)
     if not os.path.exists(path):
         path = TXT_PROXY_BACKUP_FILE
@@ -6141,6 +6203,7 @@ MENU_LAYOUTS = {
     'nimbaha_menu': get_nimbaha_menu_layout,
     'github_menu': get_github_menu_layout,
     'auto_update_menu': get_auto_update_menu_layout,
+    'sub_stats_menu': get_sub_stats_layout,
     'sleep_menu': get_sleep_menu_layout,
     'protocol_filter_menu': get_protocol_filter_menu_layout,
     'stats_menu': get_stats_menu_layout,
