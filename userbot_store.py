@@ -2,7 +2,7 @@
 """Isolated config/stats for the third (user-facing) bot.
 
 Stored in /data/userbot_meta.db so restoring main bot_data.db does NOT wipe
-token, admins, webhook, or user counters.
+token, admins, webhook, user language, or user counters.
 """
 from __future__ import annotations
 
@@ -12,15 +12,18 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional
 
-DATA_DIR = os.environ.get("DATA_DIR", "/data")
-if not os.path.isdir(DATA_DIR):
-    DATA_DIR = os.environ.get("PWD", ".")
+DATA_DIR = os.environ.get("DATA_DIR") or os.path.dirname(
+    os.environ.get("DB_FILE", "/data/bot_data.db")
+)
+if not DATA_DIR or DATA_DIR.endswith(".db"):
+    DATA_DIR = "/data"
+os.makedirs(DATA_DIR, exist_ok=True)
+
 META_DB = os.environ.get("USERBOT_META_DB", os.path.join(DATA_DIR, "userbot_meta.db"))
 JSON_FALLBACK = os.path.join(DATA_DIR, "userbot_config.json")
 
 
 def _conn():
-    os.makedirs(os.path.dirname(META_DB) or ".", exist_ok=True)
     c = sqlite3.connect(META_DB, timeout=30)
     c.row_factory = sqlite3.Row
     return c
@@ -39,26 +42,30 @@ def init():
                 username TEXT,
                 first_seen REAL,
                 last_seen REAL,
-                requests INTEGER DEFAULT 0
+                requests INTEGER DEFAULT 0,
+                lang TEXT DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS admins (
                 user_id INTEGER PRIMARY KEY
             );
+            CREATE TABLE IF NOT EXISTS sub_hits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                ts REAL NOT NULL,
+                day TEXT NOT NULL,
+                hour INTEGER NOT NULL,
+                ip TEXT DEFAULT '',
+                ua TEXT DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_sub_hits_day ON sub_hits(day);
+            CREATE INDEX IF NOT EXISTS idx_sub_hits_kind_day ON sub_hits(kind, day);
             """
         )
-        # migrate from json fallback if meta empty
-        row = c.execute("SELECT COUNT(*) AS n FROM meta").fetchone()
-        if False:
-            pass
-        n = c.execute("SELECT COUNT(*) AS n FROM meta").fetchone()["n"]
-        if n == 0 and os.path.isfile(JSON_FALLBACK):
+        # migrate lang column if old DB
+        cols = [r["name"] for r in c.execute("PRAGMA table_info(users)").fetchall()]
+        if "lang" not in cols:
             try:
-                data = json.loads(open(JSON_FALLBACK, "r", encoding="utf-8").read())
-                for k, v in (data or {}).items():
-                    c.execute(
-                        "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
-                        (k, json.dumps(v) if not isinstance(v, str) else v),
-                    )
+                c.execute("ALTER TABLE users ADD COLUMN lang TEXT DEFAULT ''")
             except Exception:
                 pass
         c.commit()
@@ -75,27 +82,14 @@ def set_(key: str, value: str) -> None:
     init()
     with _conn() as c:
         c.execute(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
-            (key, value if value is not None else ""),
+            "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
         )
         c.commit()
-    # mirror critical keys to json for easy backup without touching bot_data.db
-    try:
-        data = {}
-        if os.path.isfile(JSON_FALLBACK):
-            data = json.loads(open(JSON_FALLBACK, "r", encoding="utf-8").read() or "{}")
-        data[key] = value
-        open(JSON_FALLBACK, "w", encoding="utf-8").write(json.dumps(data, ensure_ascii=False, indent=2))
-    except Exception:
-        pass
 
 
 def get_token() -> str:
-    return (
-        (get("token") or "").strip()
-        or os.environ.get("USER_BOT_TOKEN", "").strip()
-        or os.environ.get("BOT_TOKEN_3", "").strip()
-    )
+    return (get("token") or "").strip()
 
 
 def set_token(token: str) -> None:
@@ -104,23 +98,11 @@ def set_token(token: str) -> None:
 
 def get_admins() -> List[int]:
     init()
-    ids: List[int] = []
+    ids = []
     with _conn() as c:
         for r in c.execute("SELECT user_id FROM admins"):
             ids.append(int(r["user_id"]))
-    extra = (get("admin_ids") or "").strip()
-    if extra:
-        for part in extra.replace(";", ",").split(","):
-            part = part.strip()
-            if part.isdigit():
-                ids.append(int(part))
-    # env ADMIN_IDS
-    env = os.environ.get("USER_BOT_ADMINS") or os.environ.get("ADMIN_IDS") or ""
-    for part in env.replace(";", ",").split(","):
-        part = part.strip()
-        if part.isdigit():
-            ids.append(int(part))
-    return sorted(set(ids))
+    return ids
 
 
 def add_admin(user_id: int) -> None:
@@ -149,10 +131,95 @@ def touch_user(user_id: int, username: str = "") -> None:
             )
         else:
             c.execute(
-                "INSERT INTO users(user_id,username,first_seen,last_seen,requests) VALUES(?,?,?,?,1)",
+                "INSERT INTO users(user_id,username,first_seen,last_seen,requests,lang) VALUES(?,?,?,?,1,'')",
                 (int(user_id), username or "", now, now),
             )
         c.commit()
+
+
+def get_user_lang(user_id: int) -> str:
+    """Return 'fa' / 'en' / '' if not set."""
+    init()
+    with _conn() as c:
+        row = c.execute("SELECT lang FROM users WHERE user_id=?", (int(user_id),)).fetchone()
+        if not row:
+            return ""
+        lang = (row["lang"] or "").strip().lower()
+        if lang in ("fa", "en"):
+            return lang
+        return ""
+
+
+def set_user_lang(user_id: int, lang: str) -> None:
+    lang = (lang or "").strip().lower()
+    if lang not in ("fa", "en"):
+        return
+    init()
+    now = time.time()
+    with _conn() as c:
+        row = c.execute("SELECT user_id FROM users WHERE user_id=?", (int(user_id),)).fetchone()
+        if row:
+            c.execute("UPDATE users SET lang=?, last_seen=? WHERE user_id=?", (lang, now, int(user_id)))
+        else:
+            c.execute(
+                "INSERT INTO users(user_id,username,first_seen,last_seen,requests,lang) VALUES(?,?,?,?,0,?)",
+                (int(user_id), "", now, now, lang),
+            )
+        c.commit()
+
+
+def record_sub_hit(kind: str = "config", ip: str = "", ua: str = "") -> None:
+    """kind: config | proxy"""
+    init()
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    hour = int(time.strftime("%H", time.gmtime(now)))
+    kind = (kind or "config").strip().lower()
+    with _conn() as c:
+        c.execute(
+            "INSERT INTO sub_hits(kind,ts,day,hour,ip,ua) VALUES(?,?,?,?,?,?)",
+            (kind, now, day, hour, (ip or "")[:64], (ua or "")[:180]),
+        )
+        # prune older than 30 days
+        c.execute("DELETE FROM sub_hits WHERE ts < ?", (now - 30 * 86400,))
+        c.commit()
+
+
+def sub_stats(kind: str = "config") -> Dict[str, Any]:
+    init()
+    kind = (kind or "config").strip().lower()
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    with _conn() as c:
+        today = c.execute(
+            "SELECT COUNT(*) AS n FROM sub_hits WHERE kind=? AND day=?",
+            (kind, day),
+        ).fetchone()["n"]
+        total = c.execute(
+            "SELECT COUNT(*) AS n FROM sub_hits WHERE kind=?",
+            (kind,),
+        ).fetchone()["n"]
+        by_hour = c.execute(
+            "SELECT hour, COUNT(*) AS n FROM sub_hits WHERE kind=? AND day=? GROUP BY hour ORDER BY hour",
+            (kind, day),
+        ).fetchall()
+        # last 7 days
+        days = c.execute(
+            "SELECT day, COUNT(*) AS n FROM sub_hits WHERE kind=? AND ts > ? GROUP BY day ORDER BY day DESC LIMIT 7",
+            (kind, time.time() - 7 * 86400),
+        ).fetchall()
+        uniq_today = c.execute(
+            "SELECT COUNT(DISTINCT ip) AS n FROM sub_hits WHERE kind=? AND day=? AND ip!=''",
+            (kind, day),
+        ).fetchone()["n"]
+    hours = {int(r["hour"]): int(r["n"]) for r in by_hour}
+    return {
+        "kind": kind,
+        "today": int(today),
+        "total": int(total),
+        "unique_ip_today": int(uniq_today),
+        "by_hour_today": hours,
+        "last_7_days": [(r["day"], int(r["n"])) for r in days],
+    }
 
 
 def stats() -> Dict[str, Any]:
@@ -164,15 +231,19 @@ def stats() -> Dict[str, Any]:
             (time.time() - 86400,),
         ).fetchone()["n"]
         reqs = c.execute("SELECT COALESCE(SUM(requests),0) AS n FROM users").fetchone()["n"]
-        admins = c.execute("SELECT COUNT(*) AS n FROM admins").fetchone()["n"]
+        fa = c.execute("SELECT COUNT(*) AS n FROM users WHERE lang='fa'").fetchone()["n"]
+        en = c.execute("SELECT COUNT(*) AS n FROM users WHERE lang='en'").fetchone()["n"]
+        adm = c.execute("SELECT COUNT(*) AS n FROM admins").fetchone()["n"]
     token = get_token()
+    tail = ("…" + token[-8:]) if token and len(token) > 8 else (token or "(empty)")
     return {
         "users_total": total,
         "users_24h": active_24h,
         "requests_total": reqs,
-        "admins": admins,
-        "token_set": bool(token),
-        "token_tail": ("..." + token[-6:]) if token and len(token) > 6 else ("set" if token else "missing"),
+        "users_fa": fa,
+        "users_en": en,
+        "admins": adm,
+        "token_tail": tail,
         "webhook": get("webhook_url") or "",
         "meta_db": META_DB,
     }
@@ -184,89 +255,31 @@ def set_webhook_url(url: str) -> None:
 
 def get_webhook_info(token=None):
     import urllib.request
+    import urllib.parse
     token = (token or get_token() or "").strip()
     if not token:
         return {"ok": False, "description": "no token"}
     api = f"https://api.telegram.org/bot{token}/getWebhookInfo"
     try:
-        with urllib.request.urlopen(api, timeout=20) as resp:
+        with urllib.request.urlopen(api, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8", errors="ignore"))
     except Exception as e:
         return {"ok": False, "description": str(e)}
 
 
 def suggest_webhook_url() -> str:
-    base = (
+    domain = (
         os.environ.get("WEBHOOK_BASE_URL")
-        or os.environ.get("USER_BOT_WEBHOOK_BASE")
+        or os.environ.get("RAILWAY_PUBLIC_DOMAIN")
+        or os.environ.get("RAILWAY_STATIC_URL")
         or ""
-    ).rstrip("/")
-    if not base:
-        domain = (
-            os.environ.get("RAILWAY_PUBLIC_DOMAIN")
-            or os.environ.get("RAILWAY_STATIC_URL")
-            or ""
-        ).strip()
-        if domain and not domain.startswith("http"):
-            domain = "https://" + domain
-        base = domain.rstrip("/")
+    ).strip()
+    if domain and not domain.startswith("http"):
+        domain = "https://" + domain
+    base = domain.rstrip("/")
     if not base:
         return ""
     path = (os.environ.get("USER_BOT_WEBHOOK_PATH") or "/userbot/webhook").strip()
     if not path.startswith("/"):
         path = "/" + path
     return base + path
-
-
-def apply_webhook(token=None):
-    import urllib.request
-    import urllib.parse
-    token = (token or get_token() or "").strip()
-    if not token:
-        return {"ok": False, "description": "no token"}
-    url = (get("webhook_url") or "").strip()
-    if not url:
-        api = f"https://api.telegram.org/bot{token}/deleteWebhook?drop_pending_updates=false"
-    else:
-        api = "https://api.telegram.org/bot{}/setWebhook?{}".format(
-            token, urllib.parse.urlencode({"url": url, "drop_pending_updates": "false"})
-        )
-    try:
-        with urllib.request.urlopen(api, timeout=20) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="ignore"))
-    except Exception as e:
-        return {"ok": False, "description": str(e)}
-
-
-def status_text() -> str:
-    s = stats()
-    wh = s["webhook"] or "(خالی — polling)"
-    info = get_webhook_info()
-    if isinstance(info, dict) and info.get("ok") and isinstance(info.get("result"), dict):
-        r = info["result"]
-        live = r.get("url") or "(ست‌نشده روی تلگرام)"
-        pending = r.get("pending_update_count", 0)
-        last_err = r.get("last_error_message") or ""
-        live_line = f"📡 وضعیت تلگرام: `{live}`\n⏳ pending: `{pending}`"
-        if last_err:
-            live_line += f"\n⚠️ last_error: `{last_err[:140]}`"
-    else:
-        desc = info.get("description", "") if isinstance(info, dict) else str(info)
-        live_line = f"📡 وضعیت تلگرام: نامشخص (`{desc}`)"
-    sug = suggest_webhook_url()
-    if sug:
-        sug_line = f"💡 URL پیشنهادی سرور: `{sug}`\n"
-    else:
-        sug_line = "💡 برای پیشنهاد خودکار: env `WEBHOOK_BASE_URL` یا `RAILWAY_PUBLIC_DOMAIN`\n"
-    return (
-        "🤖 **وضعیت ربات سوم (کاربری)**\n\n"
-        f"🔑 توکن: `{s['token_tail']}`\n"
-        f"👥 کاربران: **{s['users_total']}** (۲۴س: {s['users_24h']})\n"
-        f"📥 مجموع درخواست: **{s['requests_total']}**\n"
-        f"🛡 ادمین‌ها: **{s['admins']}**\n"
-        f"🗂 Webhook ذخیره‌شده: `{wh}`\n"
-        f"{live_line}\n"
-        f"{sug_line}"
-        f"🗄 متا جدا: `{s['meta_db']}`\n\n"
-        "_توکن/webhook در userbot_meta.db می‌مانند و با ریستور bot_data.db پاک نمی‌شوند._"
-    )
