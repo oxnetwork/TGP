@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Config Vault — User Bot v1.2
+Config Vault — User Bot v1.3
 Professional companion bot for Railway.
 """
 from __future__ import annotations
@@ -49,7 +49,7 @@ def _load_user_bot_token():
     return ""
 
 USER_BOT_TOKEN = _load_user_bot_token()
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 XRAY_DISCLAIMER = (
     "⚠️ **نکته مهم در مورد تست:**\n\n"
@@ -79,6 +79,131 @@ PROTO_LABEL = {
     "hysteria2": "Hysteria2",
     "telegram proxy": "TG Proxy",
 }
+
+
+
+# ---------- i18n ----------
+TEXTS = {
+    "fa": {
+        "choose_lang": "🌐 **لطفاً زبان خود را انتخاب کنید**\nPlease select your language:",
+        "lang_saved": "✅ زبان فارسی ذخیره شد.",
+        "home": (
+            "🔓 **Config Vault** `v{ver}`\n\n"
+            "از منوی زیر کانفیگ بگیرید.\n"
+            "موجودی استخر یک‌ساعته: **{pool}**\n\n"
+            "👇 روش دریافت را انتخاب کنید:"
+        ),
+        "btn_test": "🧪 تست کانفیگ‌های اخیر ({n})",
+        "btn_fast": "⚡️ دریافت سریع",
+        "btn_countries": "🌍 کشورها",
+        "btn_protos": "⚙️ پروتکل‌ها",
+        "btn_stats": "📊 آمار استخر",
+        "btn_lang": "🌐 تغییر زبان",
+        "btn_admin": "🛡 ادمین",
+        "btn_back": "🔙 بازگشت",
+        "btn_home": "🏠 خانه",
+        "guide": (
+            "📖 راهنمای دکمه‌ها\n\n"
+            "🧪 تست کانفیگ‌های اخیر\n"
+            "کانفیگ‌ها با هسته Xray تست می‌شوند و فقط سالم‌ها ارسال می‌شوند.\n\n"
+            "⚡️ دریافت سریع\n"
+            "بدون تست دوباره، از استخر یک‌ساعته فایل می‌گیرید.\n\n"
+            "🌍 کشورها / ⚙️ پروتکل‌ها\n"
+            "فیلتر بر اساس کشور یا نوع کانفیگ.\n\n"
+            "📊 آمار استخر\n"
+            "وضعیت موجودی فعلی.\n\n"
+            "{disclaimer}"
+        ),
+        "countries_title": "🌍 انتخاب کشور",
+        "protos_title": "⚙️ انتخاب پروتکل",
+        "no_access": "⛔ برای استفاده باید عضو کانال‌های لازم باشید.",
+        "pick_lang_fa": "🇮🇷 فارسی",
+        "pick_lang_en": "🇬🇧 English",
+        "lang_menu": "🌐 تغییر زبان\n\nزبان فعلی: **{cur}**",
+        "only_admin": "فقط ادمین",
+        "pool_stats": "📊 **آمار استخر**\n\nکل: **{total}**\nپروتکل‌ها: {protos}\nکشورها: {countries}",
+    },
+    "en": {
+        "choose_lang": "🌐 **Please select your language**\nلطفاً زبان خود را انتخاب کنید:",
+        "lang_saved": "✅ English language saved.",
+        "home": (
+            "🔓 **Config Vault** `v{ver}`\n\n"
+            "Pick configs from the menu below.\n"
+            "1-hour pool size: **{pool}**\n\n"
+            "👇 Choose how to receive:"
+        ),
+        "btn_test": "🧪 Test recent configs ({n})",
+        "btn_fast": "⚡️ Quick receive",
+        "btn_countries": "🌍 Countries",
+        "btn_protos": "⚙️ Protocols",
+        "btn_stats": "📊 Pool stats",
+        "btn_lang": "🌐 Change language",
+        "btn_admin": "🛡 Admin",
+        "btn_back": "🔙 Back",
+        "btn_home": "🏠 Home",
+        "guide": (
+            "📖 Button guide\n\n"
+            "🧪 Test recent configs\n"
+            "Configs are tested with Xray; only working ones are sent.\n\n"
+            "⚡️ Quick receive\n"
+            "Get a file from the 1-hour pool without retesting.\n\n"
+            "🌍 Countries / ⚙️ Protocols\n"
+            "Filter by country or protocol.\n\n"
+            "📊 Pool stats\n"
+            "Current inventory.\n\n"
+            "{disclaimer}"
+        ),
+        "countries_title": "🌍 Select country",
+        "protos_title": "⚙️ Select protocol",
+        "no_access": "⛔ Join the required channels to use the bot.",
+        "pick_lang_fa": "🇮🇷 فارسی",
+        "pick_lang_en": "🇬🇧 English",
+        "lang_menu": "🌐 Change language\n\nCurrent: **{cur}**",
+        "only_admin": "Admins only",
+        "pool_stats": "📊 **Pool stats**\n\nTotal: **{total}**\nProtocols: {protos}\nCountries: {countries}",
+    },
+}
+
+XRAY_DISCLAIMER_EN = (
+    "⚠️ **About testing:**\n\n"
+    "Recent configs are tested with Xray on servers outside Iran.\n\n"
+    "A config may pass the test server but still be limited on your ISP."
+)
+
+
+def t(uid: int, key: str, **kw) -> str:
+    lang = "fa"
+    try:
+        if userbot_store:
+            lang = userbot_store.get_user_lang(uid) or "fa"
+    except Exception:
+        lang = "fa"
+    if lang not in TEXTS:
+        lang = "fa"
+    s = TEXTS[lang].get(key) or TEXTS["fa"].get(key) or key
+    try:
+        return s.format(**kw) if kw else s
+    except Exception:
+        return s
+
+
+def lang_buttons():
+    return [
+        [
+            Button.inline("🇮🇷 فارسی", "set_lang_fa"),
+            Button.inline("🇬🇧 English", "set_lang_en"),
+        ]
+    ]
+
+
+def user_lang(uid: int) -> str:
+    try:
+        if userbot_store:
+            return userbot_store.get_user_lang(uid) or ""
+    except Exception:
+        pass
+    return ""
+
 
 
 COUNTRY_FA = {
@@ -240,21 +365,20 @@ def home_text() -> str:
         "👇 لطفاً یکی از گزینه‌های زیر را انتخاب کنید:"
     )
 
-def home_buttons(is_admin=False):
-    total = count_pool()
-    max_n = int(get_setting("userbot_max_per_request", "40") or 40)
-    show = min(total, max_n) if total else 0
+def home_buttons(is_admin: bool = False, uid: int = 0):
+    max_req = int(get_setting("userbot_max_request", "10") or 10)
     btns = [
-        [Button.inline(f"🧪 تست کانفیگ‌های اخیر ( {show} )", "go_xray_ALL_ALL")],
-        [Button.inline(f"⚡️ دریافت سریع ( {show} )", "go_fast_ALL_ALL")],
+        [Button.inline(t(uid, "btn_test", n=max_req), "go_xray_all")],
+        [Button.inline(t(uid, "btn_fast"), "go_fast_all")],
         [
-            Button.inline("🌍 کشورها", "menu_countries"),
-            Button.inline("⚙️ پروتکل‌ها", "menu_protos"),
+            Button.inline(t(uid, "btn_countries"), "menu_countries"),
+            Button.inline(t(uid, "btn_protos"), "menu_protos"),
         ],
-        [Button.inline("📊 آمار استخر", "pool_stats")],
+        [Button.inline(t(uid, "btn_stats"), "pool_stats")],
+        [Button.inline(t(uid, "btn_lang"), "menu_lang")],
     ]
     if is_admin:
-        btns.append([Button.inline("🛠 پنل مدیریت", "admin")])
+        btns.append([Button.inline(t(uid, "btn_admin"), "admin")])
     return btns
 
 
@@ -524,20 +648,19 @@ async def on_start(event):
     if not await ensure_access(event):
         return
     uid = event.sender_id
+    lang = user_lang(uid)
+    if not lang:
+        await event.respond(
+            TEXTS["fa"]["choose_lang"],
+            buttons=lang_buttons(),
+            parse_mode="md",
+        )
+        return
+
     first_key = f"userbot_welcomed_{uid}"
     if get_setting(first_key, "0") != "1":
-        guide = (
-            "📖 راهنمای دکمه‌ها\n\n"
-            "🧪 تست کانفیگ‌های اخیر\n"
-            "کانفیگ‌ها با هسته Xray تست می‌شوند و فقط سالم‌ها ارسال می‌شوند.\n\n"
-            "⚡️ دریافت سریع\n"
-            "بدون تست دوباره، از استخر یک‌ساعته فایل می‌گیرید.\n\n"
-            "🌍 کشورها / ⚙️ پروتکل‌ها\n"
-            "فیلتر بر اساس کشور یا نوع کانفیگ.\n\n"
-            "📊 آمار استخر\n"
-            "وضعیت موجودی فعلی.\n\n"
-            f"{XRAY_DISCLAIMER}"
-        )
+        disc = XRAY_DISCLAIMER if lang == "fa" else XRAY_DISCLAIMER_EN
+        guide = t(uid, "guide", disclaimer=disc)
         try:
             msg = await event.respond(guide)
             try:
@@ -548,10 +671,11 @@ async def on_start(event):
         except Exception as e:
             log.warning("first-start guide failed: %s", e)
     await event.respond(
-        home_text(),
-        buttons=home_buttons(uid == ADMIN_USER_ID),
-        parse_mode="md"
+        home_text(uid),
+        buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid),
+        parse_mode="md",
     )
+
 
 
 @bot.on(events.NewMessage(pattern=r"^/admin"))
@@ -615,13 +739,13 @@ async def on_cb(event):
         channels = parse_channels(raw_ch)
         is_ok, missing = await check_all_channels(uid, channels)
         if is_ok:
-            await event.edit(home_text(), buttons=home_buttons(uid == ADMIN_USER_ID), parse_mode="md")
+            await event.edit(home_text(uid), buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid), parse_mode="md")
         else:
             await event.answer(f"هنوز در {len(missing)} کانال عضو نشده‌اید!", alert=True)
         return
 
     if data == "home":
-        return await event.edit(home_text(), buttons=home_buttons(uid == ADMIN_USER_ID), parse_mode="md")
+        return await event.edit(home_text(uid), buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid), parse_mode="md")
 
     if data == "help":
         text = (
