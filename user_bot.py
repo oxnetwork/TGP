@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Config Vault — User Bot v1.3
+Config Vault — User Bot v1.3.1
 Professional companion bot for Railway.
 """
 from __future__ import annotations
@@ -49,7 +49,7 @@ def _load_user_bot_token():
     return ""
 
 USER_BOT_TOKEN = _load_user_bot_token()
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 XRAY_DISCLAIMER = (
     "⚠️ **نکته مهم در مورد تست:**\n\n"
@@ -645,8 +645,6 @@ async def on_start(event):
     except Exception:
         pass
 
-    if not await ensure_access(event):
-        return
     uid = event.sender_id
     lang = user_lang(uid)
     if not lang:
@@ -655,6 +653,9 @@ async def on_start(event):
             buttons=lang_buttons(),
             parse_mode="md",
         )
+        return
+
+    if not await ensure_access(event):
         return
 
     first_key = f"userbot_welcomed_{uid}"
@@ -689,6 +690,62 @@ async def on_admin(event):
 async def on_cb(event):
     data = event.data.decode("utf-8")
     uid = event.sender_id
+
+    # --- language select / change (must be before ensure_access) ---
+    if data in ("set_lang_fa", "set_lang_en"):
+        lang = "fa" if data.endswith("fa") else "en"
+        try:
+            if userbot_store:
+                userbot_store.set_user_lang(uid, lang)
+                # ensure user row exists
+                try:
+                    u = await event.get_sender()
+                    userbot_store.touch_user(uid, getattr(u, "username", "") or "")
+                    userbot_store.set_user_lang(uid, lang)
+                except Exception:
+                    pass
+        except Exception as e:
+            log.warning("set_user_lang failed: %s", e)
+            try:
+                await event.answer("DB error", alert=True)
+            except Exception:
+                pass
+            return
+        try:
+            await event.answer("OK")
+        except Exception:
+            pass
+        # confirm + open home
+        try:
+            await event.edit(
+                t(uid, "lang_saved"),
+                buttons=[[Button.inline(t(uid, "btn_home"), "home")]],
+                parse_mode="md",
+            )
+        except Exception:
+            try:
+                await event.respond(
+                    t(uid, "lang_saved"),
+                    buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid),
+                    parse_mode="md",
+                )
+            except Exception as e:
+                log.warning("lang confirm UI failed: %s", e)
+        return
+
+    if data == "menu_lang":
+        cur = user_lang(uid) or "fa"
+        cur_label = "فارسی" if cur == "fa" else "English"
+        try:
+            await event.answer()
+        except Exception:
+            pass
+        await event.edit(
+            t(uid, "lang_menu", cur=cur_label),
+            buttons=lang_buttons() + [[Button.inline(t(uid, "btn_back"), "home")]],
+            parse_mode="md",
+        )
+        return
 
     if data == "admin" or data.startswith("adm_"):
         if uid != ADMIN_USER_ID:
