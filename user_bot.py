@@ -49,7 +49,7 @@ def _load_user_bot_token():
     return ""
 
 USER_BOT_TOKEN = _load_user_bot_token()
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 
 XRAY_DISCLAIMER = (
     "⚠️ **نکته مهم در مورد تست:**\n\n"
@@ -309,11 +309,20 @@ async def ensure_access(event) -> bool:
     uid = event.sender_id
     if uid == ADMIN_USER_ID:
         return True
-    if get_setting("userbot_enabled", "1") != "1":
+    # default ON for public users
+    enabled = (get_setting("userbot_enabled", "1") or "1").strip()
+    if enabled != "1":
         msg = "🔴 ربات موقتاً خاموش است. لطفاً بعداً سر بزنید."
         try:
-            if hasattr(event, "answer"):
-                await event.answer("ربات موقتا خاموش است", alert=True)
+            if hasattr(event, "data"):
+                try:
+                    await event.answer("ربات خاموش است — از پنل ادمین روشن کنید", alert=True)
+                except Exception:
+                    pass
+                try:
+                    await event.respond(msg, parse_mode="md")
+                except Exception:
+                    pass
             else:
                 await event.respond(msg, parse_mode="md")
         except Exception:
@@ -366,46 +375,52 @@ def home_text(uid: int = 0) -> str:
             "استخر فعلا خالی است.\n"
             "چند دقیقه دیگر دوباره امتحان کنید."
         )
-    # prefer i18n home if available
-    try:
-        base = t(uid, "home", ver=VERSION, pool=total)
-        if base and base != "home":
-            return base + f"\n\n⏱️ `{hours}`h · 📦 `{total}`"
-    except Exception:
-        pass
     if lang == "en":
         return (
             "💎 **Daily Config**\n\n"
-            "Browse and filter the latest configs.\n\n"
-            f"⏱️ Window: `{hours}` hour(s)\n"
-            f"📦 Active pool: `{total}`\n\n"
-            "👇 Choose an option:"
+            "Browse the latest collected configs.\n"
+            "You can filter by country or protocol.\n\n"
+            f"⏱️ Retention window: `{hours}` hour(s)\n"
+            f"📦 Active pool: `{total}` configs\n\n"
+            "👇 Please choose an option:"
         )
+    # classic Persian UI (no version string)
     return (
         "💎 **دریافت کانفیگ روزانه**\n\n"
         "بهترین و تازه‌ترین کانفیگ‌های جمع‌آوری‌شده در اختیار شماست.\n"
-        "می‌توانید بر اساس کشور یا پروتکل فیلتر کنید.\n\n"
+        "شما می‌توانید بر اساس کشور یا پروتکل فیلتر مورد نظر خود را اعمال کنید.\n\n"
         f"⏱️ بازه نگهداری: `{hours}` ساعت اخیر\n"
         f"📦 موجودی فعال: `{total}` کانفیگ\n\n"
         "👇 لطفاً یکی از گزینه‌های زیر را انتخاب کنید:"
     )
 
 
+
 def home_buttons(is_admin: bool = False, uid: int = 0):
-    max_req = int(get_setting("userbot_max_request", "10") or 10)
+    max_req = int(get_setting("userbot_max_request", get_setting("userbot_max_per_request", "10")) or 10)
+    lang = user_lang(uid) or "fa"
+    if lang == "en":
+        btns = [
+            [Button.inline(f"🧪 Test recent configs ({max_req})", "go_xray_all")],
+            [Button.inline("⚡️ Quick receive", "go_fast_all")],
+            [Button.inline("🌍 Countries", "menu_countries"), Button.inline("⚙️ Protocols", "menu_protos")],
+            [Button.inline("📊 Pool stats", "pool_stats")],
+            [Button.inline("🌐 Change language", "menu_lang")],
+        ]
+        if is_admin:
+            btns.append([Button.inline("🛡 Admin", "admin")])
+        return btns
     btns = [
-        [Button.inline(t(uid, "btn_test", n=max_req), "go_xray_all")],
-        [Button.inline(t(uid, "btn_fast"), "go_fast_all")],
-        [
-            Button.inline(t(uid, "btn_countries"), "menu_countries"),
-            Button.inline(t(uid, "btn_protos"), "menu_protos"),
-        ],
-        [Button.inline(t(uid, "btn_stats"), "pool_stats")],
-        [Button.inline(t(uid, "btn_lang"), "menu_lang")],
+        [Button.inline(f"🧪 تست کانفیگ‌های اخیر ( {max_req} )", "go_xray_all")],
+        [Button.inline("⚡️ دریافت سریع", "go_fast_all")],
+        [Button.inline("🌍 کشورها", "menu_countries"), Button.inline("⚙️ پروتکل‌ها", "menu_protos")],
+        [Button.inline("📊 آمار استخر", "pool_stats")],
+        [Button.inline("🌐 تغییر زبان", "menu_lang")],
     ]
     if is_admin:
-        btns.append([Button.inline(t(uid, "btn_admin"), "admin")])
+        btns.append([Button.inline("🛡 ادمین", "admin")])
     return btns
+
 
 
 def countries_menu():
@@ -738,42 +753,24 @@ async def on_cb(event):
                 userbot_store.set_user_lang(uid, lang)
         except Exception as e:
             log.warning("set_user_lang failed: %s", e)
-            try:
-                await event.answer("DB error", alert=True)
-            except Exception:
-                pass
-            return
         try:
             await event.answer("✅" if lang == "fa" else "OK")
         except Exception:
             pass
-        # show full panel right away (not only a dead confirm button)
+        # Language change must work for ALL users (do not hard-block on ensure_access here)
         try:
-            if not await ensure_access(event):
-                return
-            first_key = f"userbot_welcomed_{uid}"
-            if get_setting(first_key, "0") != "1":
-                disc = XRAY_DISCLAIMER if lang == "fa" else XRAY_DISCLAIMER_EN
-                try:
-                    await event.respond(t(uid, "guide", disclaimer=disc))
-                    set_setting(first_key, "1")
-                except Exception as e:
-                    log.warning("guide after lang: %s", e)
-            await event.edit(
-                home_text(uid),
-                buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid),
-                parse_mode="md",
-            )
+            text = home_text(uid)
+            buttons = home_buttons(uid == ADMIN_USER_ID, uid=uid)
+            try:
+                await event.edit(text, buttons=buttons, parse_mode="md")
+            except Exception:
+                await event.respond(text, buttons=buttons, parse_mode="md")
         except Exception as e:
             log.warning("lang -> home failed: %s", e)
             try:
-                await event.respond(
-                    home_text(uid),
-                    buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid),
-                    parse_mode="md",
-                )
-            except Exception as e2:
-                log.warning("lang respond home failed: %s", e2)
+                await event.respond("✅ زبان ذخیره شد / Language saved.")
+            except Exception:
+                pass
         return
 
 
@@ -784,12 +781,25 @@ async def on_cb(event):
             await event.answer()
         except Exception:
             pass
-        await event.edit(
-            t(uid, "lang_menu", cur=cur_label),
-            buttons=lang_buttons() + [[Button.inline(t(uid, "btn_back"), "home")]],
-            parse_mode="md",
+        text = (
+            f"🌐 تغییر زبان\n\nزبان فعلی: **{cur_label}**"
+            if cur == "fa" or user_lang(uid) != "en"
+            else f"🌐 Change language\n\nCurrent: **{cur_label}**"
         )
+        if (user_lang(uid) or "fa") == "en":
+            text = f"🌐 Change language\n\nCurrent: **{cur_label}**"
+        else:
+            text = f"🌐 تغییر زبان\n\nزبان فعلی: **{cur_label}**"
+        btns = lang_buttons() + [[Button.inline("🔙 بازگشت" if (user_lang(uid) or "fa") == "fa" else "🔙 Back", "home")]]
+        try:
+            await event.edit(text, buttons=btns, parse_mode="md")
+        except Exception:
+            try:
+                await event.respond(text, buttons=btns, parse_mode="md")
+            except Exception as e:
+                log.warning("menu_lang failed: %s", e)
         return
+
 
     if data == "admin" or data.startswith("adm_"):
         if uid != ADMIN_USER_ID:
@@ -999,6 +1009,12 @@ async def main():
     db_init()
     if get_setting("userbot_pool_hours", "1") == "5":
         set_setting("userbot_pool_hours", "1")
+    try:
+        if (get_setting("userbot_enabled", "1") or "1").strip() != "1":
+            log.warning("userbot_enabled was OFF — turning ON so public users can use the bot")
+            set_setting("userbot_enabled", "1")
+    except Exception as _e:
+        log.warning("could not ensure userbot_enabled: %s", _e)
     await bot.start(bot_token=USER_BOT_TOKEN)
     me = await bot.get_me()
     log.info(f"Vault bot @{me.username} | pool={count_pool()} | xray={XRAY_OK and xray_available()}")
