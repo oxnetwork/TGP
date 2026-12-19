@@ -49,7 +49,7 @@ def _load_user_bot_token():
     return ""
 
 USER_BOT_TOKEN = _load_user_bot_token()
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 XRAY_DISCLAIMER = (
     "⚠️ **نکته مهم در مورد تست:**\n\n"
@@ -347,23 +347,49 @@ async def ensure_access(event) -> bool:
     return True
 
 
-def home_text() -> str:
-    hours = get_setting("userbot_pool_hours", "1")
-    total = count_pool()
+def home_text(uid: int = 0) -> str:
+    try:
+        hours = get_setting("userbot_pool_hours", "1")
+        total = count_pool()
+    except Exception:
+        hours, total = "1", 0
+    lang = user_lang(uid) or "fa"
     if total == 0:
+        if lang == "en":
+            return (
+                "💎 **Daily Config**\n\n"
+                "Pool is empty right now.\n"
+                "Please try again in a few minutes."
+            )
         return (
             "💎 **دریافت کانفیگ روزانه**\n\n"
             "استخر فعلا خالی است.\n"
             "چند دقیقه دیگر دوباره امتحان کنید."
         )
+    # prefer i18n home if available
+    try:
+        base = t(uid, "home", ver=VERSION, pool=total)
+        if base and base != "home":
+            return base + f"\n\n⏱️ `{hours}`h · 📦 `{total}`"
+    except Exception:
+        pass
+    if lang == "en":
+        return (
+            "💎 **Daily Config**\n\n"
+            "Browse and filter the latest configs.\n\n"
+            f"⏱️ Window: `{hours}` hour(s)\n"
+            f"📦 Active pool: `{total}`\n\n"
+            "👇 Choose an option:"
+        )
     return (
         "💎 **دریافت کانفیگ روزانه**\n\n"
         "بهترین و تازه‌ترین کانفیگ‌های جمع‌آوری‌شده در اختیار شماست.\n"
-        "شما می‌توانید بر اساس کشور یا پروتکل فیلتر مورد نظر خود را اعمال کنید.\n\n"
+        "می‌توانید بر اساس کشور یا پروتکل فیلتر کنید.\n\n"
         f"⏱️ بازه نگهداری: `{hours}` ساعت اخیر\n"
         f"📦 موجودی فعال: `{total}` کانفیگ\n\n"
         "👇 لطفاً یکی از گزینه‌های زیر را انتخاب کنید:"
     )
+
 
 def home_buttons(is_admin: bool = False, uid: int = 0):
     max_req = int(get_setting("userbot_max_request", "10") or 10)
@@ -639,43 +665,51 @@ async def deliver(event, country: str, proto: str, use_xray: bool):
 @bot.on(events.NewMessage(pattern=r"^/start"))
 async def on_start(event):
     try:
-        if userbot_store:
-            u = await event.get_sender()
-            userbot_store.touch_user(event.sender_id, getattr(u, "username", "") or "")
-    except Exception:
-        pass
+        try:
+            if userbot_store:
+                u = await event.get_sender()
+                userbot_store.touch_user(event.sender_id, getattr(u, "username", "") or "")
+        except Exception:
+            pass
 
-    uid = event.sender_id
-    lang = user_lang(uid)
-    if not lang:
+        uid = event.sender_id
+        lang = user_lang(uid)
+        if not lang:
+            await event.respond(
+                TEXTS["fa"]["choose_lang"],
+                buttons=lang_buttons(),
+                parse_mode="md",
+            )
+            return
+
+        if not await ensure_access(event):
+            return
+
+        first_key = f"userbot_welcomed_{uid}"
+        if get_setting(first_key, "0") != "1":
+            disc = XRAY_DISCLAIMER if lang == "fa" else XRAY_DISCLAIMER_EN
+            guide = t(uid, "guide", disclaimer=disc)
+            try:
+                msg = await event.respond(guide)
+                try:
+                    await bot.pin_message(event.chat_id, msg.id, notify=False)
+                except Exception:
+                    pass
+                set_setting(first_key, "1")
+            except Exception as e:
+                log.warning("first-start guide failed: %s", e)
         await event.respond(
-            TEXTS["fa"]["choose_lang"],
-            buttons=lang_buttons(),
+            home_text(uid),
+            buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid),
             parse_mode="md",
         )
-        return
-
-    if not await ensure_access(event):
-        return
-
-    first_key = f"userbot_welcomed_{uid}"
-    if get_setting(first_key, "0") != "1":
-        disc = XRAY_DISCLAIMER if lang == "fa" else XRAY_DISCLAIMER_EN
-        guide = t(uid, "guide", disclaimer=disc)
+    except Exception as e:
+        log.exception("on_start failed: %s", e)
         try:
-            msg = await event.respond(guide)
-            try:
-                await bot.pin_message(event.chat_id, msg.id, notify=False)
-            except Exception:
-                pass
-            set_setting(first_key, "1")
-        except Exception as e:
-            log.warning("first-start guide failed: %s", e)
-    await event.respond(
-        home_text(uid),
-        buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid),
-        parse_mode="md",
-    )
+            await event.respond(f"⚠️ Error / خطا: `{type(e).__name__}: {e}`")
+        except Exception:
+            pass
+
 
 
 
@@ -696,14 +730,12 @@ async def on_cb(event):
         lang = "fa" if data.endswith("fa") else "en"
         try:
             if userbot_store:
-                userbot_store.set_user_lang(uid, lang)
-                # ensure user row exists
                 try:
                     u = await event.get_sender()
                     userbot_store.touch_user(uid, getattr(u, "username", "") or "")
-                    userbot_store.set_user_lang(uid, lang)
                 except Exception:
                     pass
+                userbot_store.set_user_lang(uid, lang)
         except Exception as e:
             log.warning("set_user_lang failed: %s", e)
             try:
@@ -712,26 +744,38 @@ async def on_cb(event):
                 pass
             return
         try:
-            await event.answer("OK")
+            await event.answer("✅" if lang == "fa" else "OK")
         except Exception:
             pass
-        # confirm + open home
+        # show full panel right away (not only a dead confirm button)
         try:
+            if not await ensure_access(event):
+                return
+            first_key = f"userbot_welcomed_{uid}"
+            if get_setting(first_key, "0") != "1":
+                disc = XRAY_DISCLAIMER if lang == "fa" else XRAY_DISCLAIMER_EN
+                try:
+                    await event.respond(t(uid, "guide", disclaimer=disc))
+                    set_setting(first_key, "1")
+                except Exception as e:
+                    log.warning("guide after lang: %s", e)
             await event.edit(
-                t(uid, "lang_saved"),
-                buttons=[[Button.inline(t(uid, "btn_home"), "home")]],
+                home_text(uid),
+                buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid),
                 parse_mode="md",
             )
-        except Exception:
+        except Exception as e:
+            log.warning("lang -> home failed: %s", e)
             try:
                 await event.respond(
-                    t(uid, "lang_saved"),
+                    home_text(uid),
                     buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid),
                     parse_mode="md",
                 )
-            except Exception as e:
-                log.warning("lang confirm UI failed: %s", e)
+            except Exception as e2:
+                log.warning("lang respond home failed: %s", e2)
         return
+
 
     if data == "menu_lang":
         cur = user_lang(uid) or "fa"
@@ -802,7 +846,16 @@ async def on_cb(event):
         return
 
     if data == "home":
-        return await event.edit(home_text(uid), buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid), parse_mode="md")
+        try:
+            await event.answer()
+        except Exception:
+            pass
+        if not await ensure_access(event):
+            return
+        try:
+            return await event.edit(home_text(uid), buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid), parse_mode="md")
+        except Exception:
+            return await event.respond(home_text(uid), buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid), parse_mode="md")
 
     if data == "help":
         text = (

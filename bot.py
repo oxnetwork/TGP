@@ -511,7 +511,15 @@ def _refresh_latest_proxies_file():
 
 
 CUSTOM_FONT_FILE = 'arial.ttf'
-CURRENT_VERSION = "9.17"
+CURRENT_VERSION = "9.18.1"
+
+def _short_sha(sha) -> str:
+    """Short git SHA for UI; safe for empty/- values."""
+    s = (str(sha) if sha is not None else "").strip()
+    if not s or s in ("-", "—", "None", "null"):
+        return "—"
+    return s[:7]
+
 SUPPORTED_PROTOCOLS = ['vless', 'vmess', 'trojan', 'ss', 'hysteria2', 'wireguard', 'telegram proxy']
 PROTOCOL_NAMES = {
     'vless': 'VLESS', 'vmess': 'VMess', 'trojan': 'Trojan',
@@ -1767,7 +1775,8 @@ def register_bot_handlers():
                 text, buttons = await layout_func(*args)
                 await bot.edit_message(event.chat_id, event.message_id, text, buttons=buttons, parse_mode='md')
             except MessageNotModifiedError: pass
-            except Exception as e: logging.error(f"❌ [PANEL EDIT ERROR] {e}")
+            except Exception as e:
+                logging.exception(f"❌ [PANEL EDIT ERROR] {e}")
 
         if data.startswith('page_'):
             try:
@@ -2306,7 +2315,27 @@ def register_bot_handlers():
 
         
         if data == "auto_update_menu":
-            return await edit_panel(get_auto_update_menu_layout)
+            try:
+                await event.answer()
+            except Exception:
+                pass
+            try:
+                text, buttons = await get_auto_update_menu_layout()
+                try:
+                    await bot.edit_message(event.chat_id, event.message_id, text, buttons=buttons, parse_mode='md')
+                except MessageNotModifiedError:
+                    pass
+                except Exception as e:
+                    logging.error(f"auto_update edit: {e}")
+                    await event.respond(text, buttons=buttons, parse_mode='md')
+                return
+            except Exception as e:
+                logging.exception("auto_update_menu: %s", e)
+                try:
+                    await event.respond(f"❌ منوی آپدیت خودکار خطا داد:\n`{type(e).__name__}: {e}`")
+                except Exception:
+                    pass
+                return
 
         if data == "au_rebuild_sub":
             try:
@@ -2602,7 +2631,7 @@ async def get_auto_update_menu_layout():
         + f"🆔 Service: `{rw_svc or '—'}`" + chr(10)
         + f"🌐 Env: `{rw_env or '—'}`" + chr(10) + chr(10)
         + f"🏷 آخرین نسخه: `{_short_sha(last_sha)}`" + chr(10)
-        + f"SHA: `{last_sha[:12] if last_sha and last_sha != "-" else "—"}`" + chr(10)
+        + f"SHA: `{_short_sha(last_sha)}`" + chr(10)
         + f"آخرین چک: {last_check}"
     )
     buttons = [
