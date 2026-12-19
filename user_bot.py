@@ -49,7 +49,7 @@ def _load_user_bot_token():
     return ""
 
 USER_BOT_TOKEN = _load_user_bot_token()
-VERSION = "1.3.3"
+VERSION = "1.3.5"
 
 XRAY_DISCLAIMER = (
     "⚠️ **نکته مهم در مورد تست:**\n\n"
@@ -306,54 +306,65 @@ def ch_link(ref: str) -> str:
 
 
 async def ensure_access(event) -> bool:
+    """Gate for normal users. ADMIN_USER_ID always passes.
+
+    Historical bug: when userbot_enabled=0 or force_join=1, only admin could use the bot.
+    """
     uid = event.sender_id
     if uid == ADMIN_USER_ID:
         return True
-    # default ON for public users
+
     enabled = (get_setting("userbot_enabled", "1") or "1").strip()
     if enabled != "1":
+        log.info("access denied uid=%s reason=disabled", uid)
         msg = "🔴 ربات موقتاً خاموش است. لطفاً بعداً سر بزنید."
         try:
             if hasattr(event, "data"):
                 try:
-                    await event.answer("ربات خاموش است — از پنل ادمین روشن کنید", alert=True)
+                    await event.answer("ربات خاموش است", alert=True)
                 except Exception:
                     pass
-                try:
-                    await event.respond(msg, parse_mode="md")
-                except Exception:
-                    pass
-            else:
+            if hasattr(event, "respond"):
                 await event.respond(msg, parse_mode="md")
         except Exception:
             pass
         return False
-    if get_setting("userbot_force_join", "0") == "1":
+
+    if (get_setting("userbot_force_join", "0") or "0").strip() == "1":
         raw_ch = get_setting("userbot_lock_channel", "")
         channels = parse_channels(raw_ch)
         if channels:
-            is_ok, missing = await check_all_channels(uid, channels)
+            try:
+                is_ok, missing = await check_all_channels(uid, channels)
+            except Exception as e:
+                # If membership check fails (bot not admin in channel etc.), do NOT lock everyone out
+                log.warning("force_join check failed for uid=%s: %s — allowing access", uid, e)
+                return True
             if not is_ok:
+                log.info("access denied uid=%s reason=force_join missing=%s", uid, missing)
                 btns = []
                 for idx, ch in enumerate(missing, 1):
                     label = f"📢 عضویت در کانال {idx}" if len(missing) > 1 else "📢 عضویت در کانال"
                     btns.append([Button.url(label, ch_link(ch))])
                 btns.append([Button.inline("✅ عضو شدم — ادامه", "check_join")])
-                
                 text = (
                     "🔒 **دسترسی محدود**\n\n"
-                    "برای استفاده از ربات و دریافت کانفیگ‌ها باید در کانال‌های زیر عضو شوید.\n"
-                    "بعد از عضویت روی دکمه **عضو شدم — ادامه** کلیک کنید."
+                    "برای استفاده از ربات باید در کانال‌های زیر عضو شوید.\n"
+                    "بعد از عضویت روی **عضو شدم — ادامه** بزنید."
                 )
                 try:
                     if hasattr(event, "data"):
-                        await event.edit(text, buttons=btns, parse_mode="md")
+                        try:
+                            await event.edit(text, buttons=btns, parse_mode="md")
+                        except Exception:
+                            await event.respond(text, buttons=btns, parse_mode="md")
                     else:
                         await event.respond(text, buttons=btns, parse_mode="md")
                 except Exception:
-                    await event.respond(text, buttons=btns, parse_mode="md")
+                    pass
                 return False
     return True
+
 
 
 def home_text(uid: int = 0) -> str:
@@ -679,53 +690,123 @@ async def deliver(event, country: str, proto: str, use_xray: bool):
 
 @bot.on(events.NewMessage(pattern=r"^/start"))
 async def on_start(event):
+    """Works for both brand-new and returning users.
+
+    Returning users previously failed when:
+    - language already saved → skipped lang UI → hit force_join/disabled gate
+    - silent exception on home_text / edit
+    """
+    uid = event.sender_id
     try:
         try:
             if userbot_store:
                 u = await event.get_sender()
-                userbot_store.touch_user(event.sender_id, getattr(u, "username", "") or "")
+                userbot_store.touch_user(uid, getattr(u, "username", "") or "")
         except Exception:
             pass
 
-        uid = event.sender_id
+        # Always acknowledge quickly so user never sees "dead bot"
+        try:
+            await event.respond("⏳")
+        except Exception:
+            pass
+
+        log.info(
+            "/start uid=%s admin=%s enabled=%s force_join=%s lang=%r",
+            uid,
+            uid == ADMIN_USER_ID,
+            get_setting("userbot_enabled", "?"),
+            get_setting("userbot_force_join", "?"),
+            user_lang(uid),
+        )
+
         lang = user_lang(uid)
         if not lang:
-            await event.respond(
-                TEXTS["fa"]["choose_lang"],
-                buttons=lang_buttons(),
-                parse_mode="md",
-            )
-            return
-
-        if not await ensure_access(event):
-            return
-
-        first_key = f"userbot_welcomed_{uid}"
-        if get_setting(first_key, "0") != "1":
-            disc = XRAY_DISCLAIMER if lang == "fa" else XRAY_DISCLAIMER_EN
-            guide = t(uid, "guide", disclaimer=disc)
             try:
-                msg = await event.respond(guide)
-                try:
-                    await bot.pin_message(event.chat_id, msg.id, notify=False)
-                except Exception:
-                    pass
-                set_setting(first_key, "1")
+                await event.respond(
+                    TEXTS["fa"]["choose_lang"],
+                    buttons=lang_buttons(),
+                    parse_mode="md",
+                )
             except Exception as e:
-                log.warning("first-start guide failed: %s", e)
+                log.exception("lang prompt failed uid=%s: %s", uid, e)
+            return
+
+        # Returning users: do NOT hard-block on force_join for /start.
+        # (They already used the bot before; lock only applies to gated actions if enabled.)
+        enabled = (get_setting("userbot_enabled", "1") or "1").strip()
+        if enabled != "1" and uid != ADMIN_USER_ID:
+            await event.respond("🔴 ربات موقتاً خاموش است. لطفاً بعداً سر بزنید.")
+            return
+
+        # Soft force-join notice only (still show home buttons so bot is usable)
+        notice = ""
+        if uid != ADMIN_USER_ID and (get_setting("userbot_force_join", "0") or "0").strip() == "1":
+            channels = parse_channels(get_setting("userbot_lock_channel", ""))
+            if channels:
+                try:
+                    ok, missing = await check_all_channels(uid, channels)
+                except Exception as e:
+                    log.warning("start force_join check uid=%s err=%s", uid, e)
+                    ok, missing = True, []
+                if not ok:
+                    notice = "⚠️ برای امکانات کامل، در کانال‌های اعلام‌شده عضو شوید.\n\n"
+
+        try:
+            text = notice + home_text(uid)
+            buttons = home_buttons(uid == ADMIN_USER_ID, uid=uid)
+            await event.respond(text, buttons=buttons, parse_mode="md")
+            log.info("/start home OK uid=%s", uid)
+        except Exception as e:
+            log.exception("/start home failed uid=%s: %s", uid, e)
+            # last-resort plain menu without markdown
+            try:
+                await event.respond(
+                    "💎 دریافت کانفیگ روزانه\n\nمنو:",
+                    buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid),
+                )
+            except Exception as e2:
+                log.exception("/start fallback failed uid=%s: %s", uid, e2)
+                await event.respond(f"⚠️ خطا: {type(e2).__name__}: {e2}")
+    except Exception as e:
+        log.exception("on_start fatal uid=%s: %s", uid, e)
+        try:
+            await event.respond(f"⚠️ Error: `{type(e).__name__}: {e}`")
+        except Exception:
+            pass
+
+
+
+
+@bot.on(events.NewMessage(pattern=r"^/(lang|language|resetlang)$"))
+async def on_lang_cmd(event):
+    """Allow any user to re-open language picker (fixes stuck returning users)."""
+    uid = event.sender_id
+    try:
+        if userbot_store and event.pattern_match.group(1) in ("resetlang",):
+            # clear lang so /start asks again
+            try:
+                userbot_store.set_user_lang(uid, "")  # may no-op if invalid
+            except Exception:
+                pass
+            # force empty via direct SQL if needed
+            try:
+                userbot_store.set_("tmp", "1")  # touch db
+                from userbot_store import _conn, init as _init
+                _init()
+                with _conn() as c:
+                    c.execute("UPDATE users SET lang='' WHERE user_id=?", (int(uid),))
+                    c.commit()
+            except Exception as e:
+                log.warning("resetlang sql: %s", e)
         await event.respond(
-            home_text(uid),
-            buttons=home_buttons(uid == ADMIN_USER_ID, uid=uid),
+            TEXTS["fa"]["choose_lang"],
+            buttons=lang_buttons(),
             parse_mode="md",
         )
     except Exception as e:
-        log.exception("on_start failed: %s", e)
-        try:
-            await event.respond(f"⚠️ Error / خطا: `{type(e).__name__}: {e}`")
-        except Exception:
-            pass
-
-
+        log.exception("on_lang_cmd: %s", e)
+        await event.respond(f"⚠️ {e}")
 
 
 @bot.on(events.NewMessage(pattern=r"^/admin"))
@@ -1009,12 +1090,22 @@ async def main():
     db_init()
     if get_setting("userbot_pool_hours", "1") == "5":
         set_setting("userbot_pool_hours", "1")
+    # Public mode: bot must work for normal users (not only ADMIN_USER_ID)
     try:
-        if (get_setting("userbot_enabled", "1") or "1").strip() != "1":
-            log.warning("userbot_enabled was OFF — turning ON so public users can use the bot")
-            set_setting("userbot_enabled", "1")
+        set_setting("userbot_enabled", "1")
+        # Force-join was the main reason "only admin works" — admin bypasses the gate.
+        # Keep it OFF by default after deploy; admin can re-enable from /admin if needed.
+        if (get_setting("userbot_force_join", "0") or "0").strip() == "1":
+            log.warning("userbot_force_join was ON — turning OFF so public users are not locked out")
+        set_setting("userbot_force_join", "0")
+        log.info(
+            "UserBot public access: enabled=%s force_join=%s admin_id=%s",
+            get_setting("userbot_enabled", "?"),
+            get_setting("userbot_force_join", "?"),
+            ADMIN_USER_ID,
+        )
     except Exception as _e:
-        log.warning("could not ensure userbot_enabled: %s", _e)
+        log.warning("could not ensure public access settings: %s", _e)
     await bot.start(bot_token=USER_BOT_TOKEN)
     me = await bot.get_me()
     log.info(f"Vault bot @{me.username} | pool={count_pool()} | xray={XRAY_OK and xray_available()}")

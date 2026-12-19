@@ -152,7 +152,7 @@ def get_user_lang(user_id: int) -> str:
 
 def set_user_lang(user_id: int, lang: str) -> None:
     lang = (lang or "").strip().lower()
-    if lang not in ("fa", "en"):
+    if lang not in ("fa", "en", ""):
         return
     init()
     now = time.time()
