@@ -511,7 +511,7 @@ def _refresh_latest_proxies_file():
 
 
 CUSTOM_FONT_FILE = 'arial.ttf'
-CURRENT_VERSION = "9.18.1"
+CURRENT_VERSION = "9.19"
 
 def _short_sha(sha) -> str:
     """Short git SHA for UI; safe for empty/- values."""
@@ -822,7 +822,7 @@ def db_init():
         'ip_masking_enabled': '0', 'ping_filter_enabled': '0', 'ping_filter_max_ms': '1000',
         'silent_forwarding_enabled': '0',
         'config_sender': 'bot2',
-        'geoip_provider': 'ip-api', # 'ip-api', 'ipapi.co', 'ipinfo'
+        'geoip_provider': 'ip-api', # ip-api | goip | freeipapi | ipwhois | techniknews
         'live_stats_enabled': '0', 'live_stats_interval_minutes': '10', 'live_stats_message_id': '',
         'live_stats_last_update_ts': '0',
         'txt_process_notifications_enabled': '1',
@@ -987,67 +987,130 @@ def get_country_flag(country_code):
     return "".join(chr(ord(c.upper()) + 127397) for c in country_code)
 
 async def _get_location_ip_api(session, ip):
-    url = f"http://ip-api.com/json/{ip}?fields=status,country,countryCode,isp"
-    async with session.get(url, timeout=5) as response:
+    """ip-api.com — kept as primary free provider."""
+    url = f"http://ip-api.com/json/{ip}?fields=status,country,countryCode,isp,org"
+    async with session.get(url, timeout=6) as response:
         if response.status == 200 and (data := await response.json(content_type=None)).get("status") == "success":
-            return {"country": data.get("country", "N/A"),
-                    "country_code": data.get("countryCode", "N/A"),
-                    "isp": data.get("isp", "N/A")}
+            return {
+                "country": data.get("country") or "N/A",
+                "country_code": data.get("countryCode") or "N/A",
+                "isp": data.get("isp") or data.get("org") or "N/A",
+            }
     return None
 
-async def _get_location_ipapi_co(session, ip):
-    url = f"https://ipapi.co/{ip}/json/"
-    async with session.get(url, timeout=5) as response:
-        if response.status == 200:
-            data = await response.json(content_type=None)
-            if not data.get("error"):
-                return {"country": data.get("country_name", "N/A"),
-                        "country_code": data.get("country_code", "N/A"),
-                        "isp": data.get("org", "N/A")}
-    return None
 
-async def _get_location_ipinfo(session, ip):
-    url = f"https://ipinfo.io/{ip}?token={IPINFO_TOKEN}"
-    async with session.get(url, timeout=5) as response:
-        if response.status == 200:
-            data = await response.json(content_type=None)
-            isp_info = data.get("org", "N/A")
-            # Remove ASN part from ISP string (e.g., "AS15169 Google LLC" -> "Google LLC")
-            if isp_info.startswith("AS"):
-                isp_info = " ".join(isp_info.split(" ")[1:])
-            
-            country_code = data.get("country", "N/A")
-            # Use pytz to convert country code to full name
-            full_country_name = pytz.country_names.get(country_code, country_code)
-            
-            return {"country": full_country_name,
-                    "country_code": country_code,
-                    "isp": isp_info}
-    return None
+async def _get_location_goip(session, ip):
+    """goip.dynx.pro"""
+    url = f"https://goip.dynx.pro/{ip}"
+    async with session.get(url, timeout=6) as response:
+        if response.status != 200:
+            return None
+        data = await response.json(content_type=None)
+        cc = data.get("country_code") or data.get("countryCode") or "N/A"
+        return {
+            "country": data.get("country") or data.get("countryName") or cc,
+            "country_code": cc,
+            "isp": data.get("as_name") or data.get("asn") or data.get("as_domain") or "N/A",
+        }
+
+
+async def _get_location_freeipapi(session, ip):
+    """free.freeipapi.com"""
+    url = f"https://free.freeipapi.com/api/v1/json/{ip}"
+    async with session.get(url, timeout=6) as response:
+        if response.status != 200:
+            return None
+        data = await response.json(content_type=None)
+        cc = data.get("countryCode") or "N/A"
+        return {
+            "country": data.get("countryName") or cc,
+            "country_code": cc,
+            "isp": data.get("asnOrganization") or (f"AS{data.get('asn')}" if data.get("asn") else "N/A"),
+        }
+
+
+async def _get_location_ipwhois(session, ip):
+    """ipwho.is"""
+    url = f"https://ipwho.is/{ip}"
+    async with session.get(url, timeout=6) as response:
+        if response.status != 200:
+            return None
+        data = await response.json(content_type=None)
+        if data.get("success") is False:
+            return None
+        conn = data.get("connection") or {}
+        cc = data.get("country_code") or "N/A"
+        return {
+            "country": data.get("country") or cc,
+            "country_code": cc,
+            "isp": conn.get("isp") or conn.get("org") or "N/A",
+        }
+
+
+async def _get_location_techniknews(session, ip):
+    """api.techniknews.net/ipgeo"""
+    url = f"https://api.techniknews.net/ipgeo/{ip}"
+    async with session.get(url, timeout=6) as response:
+        if response.status != 200:
+            return None
+        data = await response.json(content_type=None)
+        if data.get("status") and data.get("status") != "success":
+            # some responses omit status; still usable if countryCode present
+            if not data.get("countryCode"):
+                return None
+        cc = data.get("countryCode") or "N/A"
+        return {
+            "country": data.get("country") or cc,
+            "country_code": cc,
+            "isp": data.get("isp") or data.get("org") or data.get("as") or "N/A",
+        }
+
+
+_GEOIP_PROVIDERS = {
+    "ip-api": _get_location_ip_api,
+    "goip": _get_location_goip,
+    "freeipapi": _get_location_freeipapi,
+    "ipwhois": _get_location_ipwhois,
+    "techniknews": _get_location_techniknews,
+}
+
+# order used when primary fails
+_GEOIP_FALLBACK_ORDER = ["ip-api", "goip", "freeipapi", "ipwhois", "techniknews"]
+
 
 async def get_ip_location(ip):
-    if not ip: return None
-    provider = get_setting('geoip_provider', 'ip-api')
-    
+    if not ip:
+        return None
+    provider = (get_setting("geoip_provider", "ip-api") or "ip-api").strip().lower()
+    # migrate removed providers
+    if provider in ("ipapi.co", "ipinfo", "ipinfo.io"):
+        provider = "ip-api"
+        try:
+            set_setting("geoip_provider", "ip-api")
+        except Exception:
+            pass
+
+    order = [provider] + [p for p in _GEOIP_FALLBACK_ORDER if p != provider]
     try:
         async with aiohttp.ClientSession() as session:
-            data = None
-            if provider == 'ipapi.co':
-                data = await _get_location_ipapi_co(session, ip)
-            elif provider == 'ipinfo':
-                data = await _get_location_ipinfo(session, ip)
-            else: # Default to ip-api
-                data = await _get_location_ip_api(session, ip)
-            
-            if data and data.get("country_code") and data.get("country_code") != "N/A":
-                data["flag"] = get_country_flag(data.get("country_code"))
-                return data
-            elif data:
-                logging.warning(f"⚠️ [GEO-IP WARNING] Provider {provider} returned incomplete data for IP {ip}: {data}")
-
+            for prov in order:
+                fn = _GEOIP_PROVIDERS.get(prov)
+                if not fn:
+                    continue
+                try:
+                    data = await fn(session, ip)
+                except Exception as e:
+                    logging.error(f"❌ [GEO-IP ERROR] Provider: {prov}, IP: {ip}, Error: {e}")
+                    continue
+                if data and data.get("country_code") and data.get("country_code") != "N/A":
+                    data["flag"] = get_country_flag(data.get("country_code"))
+                    if prov != provider:
+                        logging.info(f"🌍 GeoIP fallback ok: {provider}→{prov} for {ip}")
+                    return data
+                if data:
+                    logging.warning(f"⚠️ [GEO-IP WARNING] Provider {prov} incomplete for {ip}: {data}")
     except Exception as e:
         logging.error(f"❌ [GEO-IP ERROR] Provider: {provider}, IP: {ip}, Error: {e}")
-    
     return None
 
 
@@ -1794,7 +1857,11 @@ def register_bot_handlers():
             await edit_panel(get_language_menu_layout)
             return
         if data.startswith('set_geoip_'):
-            provider = data.split('_')[-1]
+            provider = data[len('set_geoip_'):].strip()
+            allowed = {'ip-api', 'goip', 'freeipapi', 'ipwhois', 'techniknews'}
+            if provider not in allowed:
+                await event.answer('سرویس نامعتبر', alert=True)
+                return
             set_setting('geoip_provider', provider)
             await edit_panel(get_geoip_provider_menu_layout)
             return
@@ -3200,11 +3267,17 @@ async def get_live_stats_menu_layout():
 
 async def get_geoip_provider_menu_layout():
     current_provider = get_setting('geoip_provider', 'ip-api')
+    if current_provider in ('ipapi.co', 'ipinfo', 'ipinfo.io'):
+        current_provider = 'ip-api'
     text = get_text('geoip_provider_title', 'fa').format(provider=f"`{current_provider}`")
+    def mark(p):
+        return '🔵' if current_provider == p else '⚪️'
     buttons = [
-        [Button.inline(f"{'🔵' if current_provider == 'ip-api' else '⚪️'} ip-api.com", "set_geoip_ip-api")],
-        [Button.inline(f"{'🔵' if current_provider == 'ipapi.co' else '⚪️'} ipapi.co", "set_geoip_ipapi.co")],
-        [Button.inline(f"{'🔵' if current_provider == 'ipinfo' else '⚪️'} ipinfo.io", "set_geoip_ipinfo")],
+        [Button.inline(f"{mark('ip-api')} ip-api.com", "set_geoip_ip-api")],
+        [Button.inline(f"{mark('goip')} goip.dynx.pro", "set_geoip_goip")],
+        [Button.inline(f"{mark('freeipapi')} freeipapi.com", "set_geoip_freeipapi")],
+        [Button.inline(f"{mark('ipwhois')} ipwho.is", "set_geoip_ipwhois")],
+        [Button.inline(f"{mark('techniknews')} techniknews", "set_geoip_techniknews")],
         [Button.inline("🔙 بازگشت به تنظیمات", "settings_menu")]
     ]
     return text, buttons

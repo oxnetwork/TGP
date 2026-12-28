@@ -49,7 +49,7 @@ def _load_user_bot_token():
     return ""
 
 USER_BOT_TOKEN = _load_user_bot_token()
-VERSION = "1.3.5"
+VERSION = "1.3.6"
 
 XRAY_DISCLAIMER = (
     "⚠️ **نکته مهم در مورد تست:**\n\n"
@@ -1064,15 +1064,39 @@ async def on_cb(event):
         text, btns = pick_actions("proto", proto, count_pool(proto=proto))
         return await event.edit(text, buttons=btns, parse_mode="md")
 
+    # "go_xray_all" / "go_fast_all" = all countries + all protocols
+    if data in ("go_xray_all", "go_fast_all"):
+        use_xray = data.startswith("go_xray")
+        if use_xray and not (XRAY_OK and xray_available()):
+            try:
+                await event.answer("Xray نیست — خروجی سریع", alert=True)
+            except Exception:
+                pass
+            use_xray = False
+        await deliver(event, "ALL", "ALL", use_xray)
+        return
+
     if data.startswith("go_xray_") or data.startswith("go_fast_"):
         use_xray = data.startswith("go_xray_")
-        payload = data.split("_", 2)[2]
-        if "_" not in payload:
+        # formats: go_xray_ALL_vless | go_xray_DE_ALL | go_xray_DE_vless
+        prefix = "go_xray_" if use_xray else "go_fast_"
+        payload = data[len(prefix):]
+        if not payload:
             return await event.answer("درخواست نامعتبر", alert=True)
-        country, proto = payload.split("_", 1)
-        proto = proto.replace("¦", "_")
+        if "_" not in payload:
+            # single token → treat as ALL/ALL fallback
+            if payload.upper() == "ALL":
+                country, proto = "ALL", "ALL"
+            else:
+                return await event.answer("درخواست نامعتبر", alert=True)
+        else:
+            country, proto = payload.split("_", 1)
+            proto = proto.replace("¦", "_")
         if use_xray and not (XRAY_OK and xray_available()):
-            await event.answer("Xray نیست — خروجی سریع", alert=True)
+            try:
+                await event.answer("Xray نیست — خروجی سریع", alert=True)
+            except Exception:
+                pass
             use_xray = False
         await deliver(event, country, proto, use_xray)
         return
