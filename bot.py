@@ -3412,7 +3412,7 @@ async def get_connectivity_test_layout():
         'tcp': 'TCP فقط',
         'xray': 'Xray',
         'singbox': 'Sing-box',
-        'auto': 'Auto (Xray→Sing-box→TCP)',
+        'auto': 'Auto (Xray→Sing-box)',
     }.get(method, method)
     px_label = {
         'off': 'خاموش (همیشه آنلاین)',
