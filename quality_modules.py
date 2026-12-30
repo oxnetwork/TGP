@@ -143,3 +143,36 @@ def smart_source_cap(source_id: str, base_cap: int) -> int:
     elif sent_ratio >= 0.12:
         cap = min(40, base_cap + 3)
     return int(cap)
+
+
+# Smart source scoring — defer chronically empty/cooldown sources
+_source_stats = {}  # key -> {ok, bad, last_ok_ts}
+
+
+def note_source_result(source_key: str, success: bool) -> None:
+    import time
+    if not source_key:
+        return
+    st = _source_stats.setdefault(str(source_key), {"ok": 0, "bad": 0, "last_ok_ts": 0.0})
+    if success:
+        st["ok"] += 1
+        st["last_ok_ts"] = time.time()
+    else:
+        st["bad"] += 1
+
+
+def source_penalty(source_key: str) -> float:
+    st = _source_stats.get(str(source_key) if source_key else "")
+    if not st:
+        return 0.0
+    total = st["ok"] + st["bad"]
+    if total < 5:
+        return 0.0
+    bad_ratio = st["bad"] / total
+    if bad_ratio < 0.7:
+        return 0.0
+    return min(1.0, 0.3 + (bad_ratio - 0.7) * 2.5)
+
+
+def source_should_defer(source_key: str) -> bool:
+    return source_penalty(source_key) >= 0.6

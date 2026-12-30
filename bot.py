@@ -518,7 +518,7 @@ def _refresh_latest_proxies_file():
 
 
 CUSTOM_FONT_FILE = 'arial.ttf'
-CURRENT_VERSION = "9.20"
+CURRENT_VERSION = "9.21"
 
 def _short_sha(sha) -> str:
     """Short git SHA for UI; safe for empty/- values."""
@@ -565,8 +565,32 @@ pipeline_stats = {
     'country_block': 0,
     'offline': 0,
     'sent': 0,
+    'cooldown': 0,
+    'proxy_quota': 0,
+    'unimportable': 0,
+    'protocol_off': 0,
+    'isp_filter': 0,
+    'no_geo': 0,
+    'format_bad': 0,
     'other_skip': 0,
 }
+
+def slog(event: str, **fields):
+    """Structured JSON log when STRUCT_LOG=1 env or setting struct_log=1."""
+    try:
+        on = os.environ.get('STRUCT_LOG', '').strip().lower() in ('1', 'true', 'yes')
+        if not on:
+            try:
+                on = get_setting('struct_log', '0') == '1'
+            except Exception:
+                on = False
+        if not on:
+            return
+        import json as _json
+        logging.info('SLOG ' + _json.dumps({'event': event, **fields}, ensure_ascii=False, default=str))
+    except Exception:
+        pass
+
 
 def bump_pipeline(key, n=1):
     """Increment in-memory funnel counter (session lifetime)."""
@@ -1905,6 +1929,9 @@ def register_bot_handlers():
             except Exception as e:
                 await event.respond(f"❌ خطا: `{e}`")
             return await edit_panel(get_connectivity_test_layout)
+        if data == 'noop_tgproxy_header':
+            await event.answer("روش تست پروکسی تلگرام را از دکمه‌های زیر انتخاب کنید")
+            return
         if data.startswith('set_tgproxy_test_'):
             method = data.split('_')[-1]  # off | tcp | mtproto
             if method in ('off', 'tcp', 'mtproto'):
@@ -3327,6 +3354,7 @@ async def get_ping_filter_layout():
 async def get_connectivity_test_layout():
     enabled = get_setting('connectivity_test_enabled', '1') == '1'
     method = (get_setting('connectivity_test_method', 'auto') or 'auto').lower()
+    px_method = (get_setting('telegram_proxy_test_method', 'tcp') or 'tcp').lower()
     status_text = get_text('hourly_status_enabled', 'fa') if enabled else get_text('hourly_status_disabled', 'fa')
     xray_status = "✅ موجود" if (XRAY_TESTER_AVAILABLE and xray_available()) else "❌ نیست"
     try:
@@ -3339,22 +3367,34 @@ async def get_connectivity_test_layout():
         'singbox': 'Sing-box',
         'auto': 'Auto (Xray→Sing-box→TCP)',
     }.get(method, method)
+    px_label = {
+        'off': 'خاموش (همیشه آنلاین)',
+        'tcp': 'TCP',
+        'mtproto': 'TCP + اعتبارسنجی secret',
+    }.get(px_method, px_method)
     text = (
         f"{get_text('connectivity_test_title', 'fa')}\n\n"
         f"{get_text('connectivity_test_desc', 'fa').format(status=status_text)}\n\n"
-        f"🛠 **روش تست:** `{method_label}`\n"
+        f"🛠 **روش تست کانفیگ:** `{method_label}`\n"
         f"📦 Xray: {xray_status}\n"
         f"📦 Sing-box: {sb_status}\n\n"
-        "اگر بعد از آپدیت Xray همه کانفیگ‌ها آفلاین شدند، روش را روی **Sing-box** یا **Auto** بگذارید."
+        f"📡 **تست پروکسی تلگرام** (`t.me/proxy` / socks / webproxy):\n"
+        f"روش فعلی: `{px_label}`\n\n"
+        "اگر بعد از آپدیت Xray همه کانفیگ‌ها آفلاین شدند، روش کانفیگ را روی **Sing-box** یا **Auto** بگذارید."
     )
     def mk(label, key):
         mark = '🔵' if method == key else '⚪️'
         return Button.inline(f"{mark} {label}", f"set_test_method_{key}")
+    def mkp(label, key):
+        mark = '🔵' if px_method == key else '⚪️'
+        return Button.inline(f"{mark} {label}", f"set_tgproxy_test_{key}")
     buttons = [
         [Button.inline(get_text('button_disable', 'fa') if enabled else get_text('button_enable', 'fa'), "toggle_connectivity_test")],
         [mk("TCP", "tcp"), mk("Xray", "xray")],
         [mk("Sing-box", "singbox"), mk("Auto", "auto")],
         [Button.inline("⬇️ دانلود Sing-box", "download_singbox")],
+        [Button.inline("— تست پروکسی تلگرام —", "noop_tgproxy_header")],
+        [mkp("خاموش", "off"), mkp("TCP", "tcp"), mkp("MTProto", "mtproto")],
         [Button.inline("🔙 بازگشت", "settings_menu")],
     ]
     return text, buttons
@@ -3646,7 +3686,15 @@ async def get_stats_menu_layout():
     snt = pipeline_stats.get('sent', 0)
     off = pipeline_stats.get('offline', 0)
     cblk = pipeline_stats.get('country_block', 0)
+    cd = pipeline_stats.get('cooldown', 0)
+    pq = pipeline_stats.get('proxy_quota', 0)
+    ui = pipeline_stats.get('unimportable', 0)
+    po = pipeline_stats.get('protocol_off', 0)
+    isp_n = pipeline_stats.get('isp_filter', 0)
+    ng = pipeline_stats.get('no_geo', 0)
+    fb = pipeline_stats.get('format_bad', 0)
     oth = pipeline_stats.get('other_skip', 0)
+    oth_sum = cd + pq + ui + po + isp_n + ng + fb + oth
     text = (
         "📈 آمار ربات\n\n"
         f"📤 کل ارسال‌ها: {total_all}\n"
@@ -3657,7 +3705,15 @@ async def get_stats_menu_layout():
         f"🇮🇷 فیلتر ایران: {irn}\n"
         f"🌍 فیلتر کشور: {cblk}\n"
         f"❌ آفلاین: {off}\n"
-        f"⏭ سایر ردها: {oth}\n"
+        f"⏭ سایر ردها (جمع): {oth_sum}\n"
+        f"   ├ cooldown: {cd}\n"
+        f"   ├ proxy_quota: {pq}\n"
+        f"   ├ unimportable: {ui}\n"
+        f"   ├ protocol_off: {po}\n"
+        f"   ├ isp_filter: {isp_n}\n"
+        f"   ├ no_geo: {ng}\n"
+        f"   ├ format_bad: {fb}\n"
+        f"   └ other: {oth}\n"
         f"✅ ارسال به کانال: {snt}\n\n"
         f"📦 NPVT\n"
         f"فایل‌ها: {npvt_files}  ·  URI: {npvt_uris}  ·  ارسال: {npvt_sent}\n"
@@ -4268,8 +4324,22 @@ async def handle_conversation(event, conv_type):
                 if not response.media or not response.file or not response.file.name.endswith('.db'):
                     return await conv.send_message("❌ لطفا یک فایل با فرمت `.db` ارسال کنید.")
                 await conv.send_message("⏳ در حال بازگردانی بکاپ و ریستارت ربات...")
-                path = await response.download_media(file=DB_FILE)
-                logging.info(f"💾 DB file replaced from backup. Path: {path}. Restarting...")
+                path = await response.download_media(file=DB_FILE + ".incoming")
+                import sqlite3, shutil
+                try:
+                    chk = sqlite3.connect(path, timeout=30)
+                    row = chk.execute("PRAGMA integrity_check").fetchone()
+                    chk.close()
+                    if not row or str(row[0]).lower() != "ok":
+                        try:
+                            os.remove(path)
+                        except Exception:
+                            pass
+                        return await conv.send_message(f"❌ فایل بکاپ سالم نیست (integrity={row}). بازگردانی لغو شد.")
+                    shutil.move(path, DB_FILE)
+                except Exception as e:
+                    return await conv.send_message(f"❌ خطا در بررسی بکاپ: {e}")
+                logging.info(f"💾 DB file replaced from backup. Path: {DB_FILE}. Restarting...")
                 await conv.send_message("✅ بکاپ با موفقیت بازگردانی شد. ربات در حال ریستارت است...")
                 os.execl(sys.executable, sys.executable, *sys.argv)
     except asyncio.TimeoutError:
@@ -4356,6 +4426,12 @@ async def process_message_from_channel(message):
                         logging.info(
                             f"⏳ NPVT file-hash cooldown skip {fname} sha={fhash[:12]} ({cooldown_min}m)"
                         )
+                        bump_pipeline('cooldown')
+                        slog('reject', reason='cooldown', file=str(fname)[:48], sha=str(fhash)[:12])
+                        try:
+                            qm.note_source_result(str(fname), False)
+                        except Exception:
+                            pass
                     else:
                         cap = qm.smart_source_cap(str(chat_id), base_cap) if base_cap > 0 else 0
                         if base_cap > 0 and not qm.source_npvt_allowed(str(chat_id), cap):
@@ -4836,8 +4912,9 @@ async def process_single_link(link, source_id):
     try:
         _ok, _why = is_client_importable(link)
         if not _ok:
-            bump_pipeline('other_skip')
+            bump_pipeline('unimportable')
             logging.info(f"🚫 unimportable config skipped ({_why}): {str(link)[:80]}...")
+            slog('reject', reason='unimportable', detail=str(_why))
             return None
     except Exception:
         pass
@@ -4845,7 +4922,8 @@ async def process_single_link(link, source_id):
     async with deduplication_lock:
         ip, port, ltype, identifier = parse_config(link)
         if not identifier or not ltype or not filters.get(ltype, False):
-            bump_pipeline('other_skip')
+            bump_pipeline('protocol_off')
+            slog('reject', reason='protocol_off', ltype=str(ltype))
             return None
         bump_pipeline('received')
 
@@ -4893,6 +4971,8 @@ async def process_single_link(link, source_id):
                 # Don't drop telegram proxies just because GeoIP failed
                 loc = {"country": "Unknown", "country_code": "XX", "isp": "N/A", "flag": "❓"}
             else:
+                bump_pipeline('no_geo')
+                slog('reject', reason='no_geo', ip=str(ip))
                 return False  # Skip non-proxy configs with no location data
 
         # --- Connectivity & Filtering ---
@@ -4901,7 +4981,8 @@ async def process_single_link(link, source_id):
 
         # Proxy share quota (e.g. 8 configs → 3 proxies)
         if ltype == 'telegram proxy' and not proxy_quota_allow(ltype):
-            bump_pipeline('other_skip')
+            bump_pipeline('proxy_quota')
+            slog('reject', reason='proxy_quota')
             return None
 
         # Telegram proxies use a SEPARATE test path (never Xray)
@@ -5005,7 +5086,8 @@ async def process_single_link(link, source_id):
                 low = isp_name.lower()
                 for n in needles:
                     if n and n in low:
-                        bump_pipeline('other_skip')
+                        bump_pipeline('isp_filter')
+                        slog('reject', reason='isp_filter', isp=isp_name)
                         logging.info(f"🏢 ISP filter skip: {isp_name} (matched '{n}')")
                         return False
 
@@ -5557,19 +5639,60 @@ async def prune_inactive_sources(event):
         await bot.send_message(event.chat_id, final_report)
 
 async def send_automated_backup():
-    if get_setting('auto_backup_enabled', '0') != '1': return
-    logging.info("💾 [BACKUP] Starting automated daily DB backup...")
-    if os.path.exists(DB_FILE):
+    """Daily DB backup: VACUUM INTO (atomic) + integrity_check, then send to admin."""
+    if get_setting('auto_backup_enabled', '0') != '1':
+        return
+    if not os.path.exists(DB_FILE):
+        logging.warning(f"⚠️ [BACKUP] DB file not found at {DB_FILE}")
+        return
+    import sqlite3, tempfile, shutil
+    tmp_path = None
+    try:
+        parent = os.path.dirname(os.path.abspath(DB_FILE)) or "/tmp"
+        fd, tmp_path = tempfile.mkstemp(prefix="bot_data_bak_", suffix=".db", dir=parent)
+        os.close(fd)
         try:
-            date_str = datetime.now(TIMEZONE).strftime('%Y-%m-%d')
-            caption = get_text('auto_backup_notification_caption', 'fa').format(date=date_str)
+            os.remove(tmp_path)
+        except Exception:
+            pass
+        try:
+            src = sqlite3.connect(DB_FILE, timeout=60)
+            src.execute("PRAGMA busy_timeout=60000")
+            safe = tmp_path.replace("'", "''")
+            src.execute(f"VACUUM INTO '{safe}'")
+            src.close()
+        except Exception as e:
+            logging.warning(f"[BACKUP] VACUUM INTO failed ({e}); copy fallback")
+            shutil.copy2(DB_FILE, tmp_path)
+        chk = sqlite3.connect(tmp_path, timeout=30)
+        row = chk.execute("PRAGMA integrity_check").fetchone()
+        chk.close()
+        if not row or str(row[0]).lower() != "ok":
+            logging.error(f"[BACKUP] integrity_check failed: {row}")
+            return
+        date_str = datetime.now(TIMEZONE).strftime("%Y-%m-%d")
+        try:
             await bot.send_message(ADMIN_USER_ID, get_text('auto_backup_notification_title', 'fa'))
-            await bot.send_file(ADMIN_USER_ID, DB_FILE, caption=caption)
-            logging.info("✅ [BACKUP] Automated DB backup sent successfully.")
+            await bot.send_file(
+                ADMIN_USER_ID,
+                tmp_path,
+                caption=get_text('auto_backup_notification_caption', 'fa').format(date=date_str),
+            )
+            logging.info("✅ [BACKUP] Atomic DB backup sent successfully.")
         except Exception as e:
             logging.error(f"❌ [BACKUP] Failed to send automated DB backup: {e}")
-    else:
-        logging.warning(f"⚠️ [BACKUP] DB file not found at {DB_FILE}")
+    except Exception as e:
+        logging.error(f"❌ [BACKUP] {e}")
+    finally:
+        if tmp_path:
+            for p in (tmp_path, tmp_path + "-wal", tmp_path + "-shm"):
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except Exception:
+                    pass
+
+
 
 async def generate_stats_pie_chart():
     stats = db_execute("SELECT type, COUNT(*) FROM successful_configs WHERE type IS NOT NULL GROUP BY type", fetch='all') or []
@@ -5849,12 +5972,49 @@ async def run_health_check():
 
     try:
         if XRAY_TESTER_AVAILABLE and xray_available():
-            sys_lines.append("Xray: آماده")
+            ver = ""
+            try:
+                xb = find_xray_binary()
+                if xb:
+                    import subprocess as _sp
+                    p = _sp.run([xb, "version"], capture_output=True, text=True, timeout=5)
+                    line = ((p.stdout or p.stderr or "").splitlines() or [""])[0]
+                    ver = line.strip()[:70]
+            except Exception:
+                ver = ""
+            sys_lines.append("Xray: آماده" + (f" · {ver}" if ver else ""))
         else:
             sys_lines.append("Xray: نیست")
             bad_lines.append("❌ هسته Xray پیدا نشد")
     except Exception:
         sys_lines.append("Xray: خطا")
+
+    try:
+        if XRAY_TESTER_AVAILABLE and singbox_available():
+            ver = ""
+            try:
+                sb = find_singbox_binary()
+                if sb:
+                    import subprocess as _sp
+                    p = _sp.run([sb, "version"], capture_output=True, text=True, timeout=5)
+                    line = ((p.stdout or p.stderr or "").splitlines() or [""])[0]
+                    ver = line.strip()[:70]
+            except Exception:
+                ver = ""
+            sys_lines.append("Sing-box: آماده" + (f" · {ver}" if ver else ""))
+        else:
+            sys_lines.append("Sing-box: نیست")
+    except Exception:
+        sys_lines.append("Sing-box: خطا")
+
+    try:
+        off_n = int(pipeline_stats.get('offline', 0) or 0)
+        rcv_n = int(pipeline_stats.get('received', 0) or 0)
+        sys_lines.append(f"تست هسته (سشن): offline={off_n} / received={rcv_n}")
+        if rcv_n >= 20 and off_n / max(rcv_n, 1) >= 0.6:
+            bad_lines.append(f"❌ نرخ آفلاین بالا: {off_n}/{rcv_n}")
+    except Exception:
+        pass
 
     try:
         usage = shutil.disk_usage(os.path.dirname(os.path.abspath(DB_FILE)) or ".")
@@ -6088,6 +6248,13 @@ async def job_daily_summary_report():
         cblk = int(pipeline_stats.get('country_block', 0) or 0)
         irn = int(pipeline_stats.get('iran_filter', 0) or 0)
         oth = int(pipeline_stats.get('other_skip', 0) or 0)
+        oth += int(pipeline_stats.get('cooldown', 0) or 0)
+        oth += int(pipeline_stats.get('proxy_quota', 0) or 0)
+        oth += int(pipeline_stats.get('unimportable', 0) or 0)
+        oth += int(pipeline_stats.get('protocol_off', 0) or 0)
+        oth += int(pipeline_stats.get('isp_filter', 0) or 0)
+        oth += int(pipeline_stats.get('no_geo', 0) or 0)
+        oth += int(pipeline_stats.get('format_bad', 0) or 0)
         denom = max(rcv, 1)
         dup_pct = 100.0 * dup / denom
         off_pct = 100.0 * off / denom
