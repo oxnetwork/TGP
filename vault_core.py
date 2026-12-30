@@ -271,34 +271,36 @@ def progress_text(done: int, total: int, online: int, offline: int, title: str =
 
 
 async def test_one(link: str, use_xray: bool = True) -> Tuple[bool, int]:
-    """use_xray=True means use real core test (Xray/Sing-box/auto), not TCP-only."""
-    if use_xray and XRAY_OK and link.startswith(("vless://", "vmess://", "trojan://", "ss://")):
+    """Test one config for the user (third) bot.
+
+    Uses the same `connectivity_test_method` setting as the main bot
+    (tcp | xray | singbox | auto, default auto). CRITICAL (v9.23): when a
+    core method is selected, a failed core test must never fall back to a
+    raw TCP port check — an open port does not prove the UUID/TLS/SNI/path
+    work, and that fallback was delivering broken vmess+TLS configs to
+    users. TCP-only checking happens only if the admin explicitly chose it.
+    """
+    if not use_xray:
+        return False, -1
+    method = (get_setting('connectivity_test_method', 'auto') or 'auto').lower().strip()
+    if method == 'tcp':
         try:
-            if test_with_core:
-                # auto tries xray then singbox
-                ok, ping = await test_with_core(link, timeout=8, method="auto")
-                if ok:
-                    return ok, ping
-            if xray_available() and test_with_xray:
-                ok, ping = await test_with_xray(link, timeout=8)
-                if ok:
-                    return ok, ping
-            if singbox_available() and test_with_singbox:
-                ok, ping = await test_with_singbox(link, timeout=8)
-                if ok:
-                    return ok, ping
+            from urllib.parse import urlparse
+            u = urlparse(link.split("#")[0])
+            if u.hostname and test_with_tcp:
+                return await test_with_tcp(u.hostname, u.port or 443, timeout=3)
+        except Exception:
+            pass
+        return False, -1
+    if method not in ('xray', 'singbox', 'auto'):
+        method = 'auto'
+    if XRAY_OK and test_with_core and link.startswith(("vless://", "vmess://", "trojan://", "ss://")):
+        try:
+            # auto = Xray first, then Sing-box; online only if a core
+            # actually carried traffic. No second/third re-test, no TCP.
+            return await test_with_core(link, timeout=8, method=method)
         except Exception as e:
             log.warning(f"core test fail: {e}")
-    try:
-        from urllib.parse import urlparse
-        if link.startswith("vmess://"):
-            # vmess host not always in URL form; skip weak TCP if parse fails
-            pass
-        u = urlparse(link.split("#")[0])
-        if u.hostname and XRAY_OK and test_with_tcp:
-            return await test_with_tcp(u.hostname, u.port or 443, timeout=3)
-    except Exception:
-        pass
     return False, -1
 
 

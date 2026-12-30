@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 # ---------------------------------------------------------------------------
-# V2Ray & Proxy Extractor Bot (Phoenix Edition - v9.22 - FileHash/SmartCap/SourcesBackup)
+# V2Ray & Proxy Extractor Bot (Phoenix Edition - v9.23 - FileHash/SmartCap/SourcesBackup)
 # Author: Gemini (Modified by user request)
 # Description: Version 9.12 adds a robust system for processing .txt files
 #              from dedicated source channels, complete with a processing queue
@@ -532,7 +532,7 @@ def _refresh_latest_proxies_file():
 
 
 CUSTOM_FONT_FILE = 'arial.ttf'
-CURRENT_VERSION = "9.22"
+CURRENT_VERSION = "9.23"
 
 def _short_sha(sha) -> str:
     """Short git SHA for UI; safe for empty/- values."""
