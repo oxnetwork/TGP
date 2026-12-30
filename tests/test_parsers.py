@@ -11,7 +11,8 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from xray_tester import (  # noqa: E402
-    build_xray_config, decode_vmess_cfg, parse_ss_link, share_link_to_outbound,
+    _xray_outbound_to_singbox, build_xray_config, decode_vmess_cfg,
+    parse_ss_link, share_link_to_outbound,
 )
 
 UUID = "11111111-2222-3333-4444-555555555555"
@@ -129,6 +130,44 @@ def test_xray_binary_accepts_generated_configs():
         r = subprocess.run([xray, "run", "-test", "-c", "/tmp/phoenix_test_cfg.json"],
                            capture_output=True, text=True)
         assert r.returncode == 0, (link[:40], r.stdout, r.stderr)
+
+
+def test_vmess_scy_tls_is_not_a_cipher():
+    # Channels put scy="tls" in vmess JSON; sing-box died with
+    # 'unsupported security type: tls' (2026-12-30 log).
+    ob = share_link_to_outbound(vmess_link(scy="tls"))
+    user = ob["settings"]["vnext"][0]["users"][0]
+    assert user["security"] == "auto"
+    sb = _xray_outbound_to_singbox(ob)
+    assert sb["security"] == "auto" and sb["tls"]["enabled"] is True
+    ob2 = share_link_to_outbound(vmess_link(scy="aes-128-gcm"))
+    assert ob2["settings"]["vnext"][0]["users"][0]["security"] == "aes-128-gcm"
+
+
+def test_vless_flow_only_on_tcp_tls():
+    ws = share_link_to_outbound(
+        f"vless://{UUID}@example.com:443?security=tls&type=ws&flow=xtls-rprx-vision&path=%2Fws#t")
+    assert "flow" not in ws["settings"]["vnext"][0]["users"][0]
+    tcp = share_link_to_outbound(
+        f"vless://{UUID}@example.com:443?security=reality&pbk=abc&type=tcp&flow=xtls-rprx-vision#t")
+    assert tcp["settings"]["vnext"][0]["users"][0]["flow"] == "xtls-rprx-vision"
+
+
+def test_core_error_capture_includes_stdout():
+    src = open(os.path.join(os.path.dirname(__file__), "..", "xray_tester.py"),
+               encoding="utf-8").read()
+    assert "stdout=err_f" in src  # Xray logs config errors to stdout
+    assert "core_config_error [%s] exit=%s" in src
+
+
+def test_extraction_forms_covered():
+    src = open(os.path.join(os.path.dirname(__file__), "..", "bot.py"),
+               encoding="utf-8").read()
+    # mono/code/bold = entities over plain raw_text; findall = multi-config
+    assert "MessageEntityPre" in src and "MessageEntityCode" in src
+    assert "_join_wrapped_links" in src
+    assert "_clean_extracted_link" in src
+    assert 'getattr(message, "buttons"' in src
 
 
 if __name__ == "__main__":

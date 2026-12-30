@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 # ---------------------------------------------------------------------------
-# V2Ray & Proxy Extractor Bot (Phoenix Edition - v9.23 - FileHash/SmartCap/SourcesBackup)
+# V2Ray & Proxy Extractor Bot (Phoenix Edition - v9.24 - FileHash/SmartCap/SourcesBackup)
 # Author: Gemini (Modified by user request)
 # Description: Version 9.12 adds a robust system for processing .txt files
 #              from dedicated source channels, complete with a processing queue
@@ -412,6 +412,19 @@ def _write_subscription_txt(path: str, links: list, kind: str = "config") -> int
         seen.add(s)
         unique.append(s)
 
+    if not unique:
+        # Never overwrite a subscription file that still holds real configs
+        # with a meta-only (header) file: an empty in-memory pool (fresh
+        # restart, second process) was clobbering the good file, so the
+        # served subscription stayed at ~340 bytes of meta headers.
+        try:
+            if os.path.exists(path) and os.path.getsize(path) >= 1024:
+                logging.warning(
+                    f"subscription {path}: pool empty, keeping existing file "
+                    f"({os.path.getsize(path)} bytes)")
+                return 0
+        except Exception:
+            pass
     meta = _build_meta_header_lines(len(unique))
     body_lines = meta + unique
     content = "\n".join(body_lines) + "\n"
@@ -532,7 +545,7 @@ def _refresh_latest_proxies_file():
 
 
 CUSTOM_FONT_FILE = 'arial.ttf'
-CURRENT_VERSION = "9.23"
+CURRENT_VERSION = "9.24"
 
 def _short_sha(sha) -> str:
     """Short git SHA for UI; safe for empty/- values."""
@@ -1762,6 +1775,57 @@ def _normalize_config_text(text: str) -> str:
         text = text.replace(ch, "")
     return text
 
+_LINK_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://",
+                 "hysteria2://", "hy2://", "wireguard://")
+
+
+def _join_wrapped_links(text: str) -> str:
+    """Rejoin a config link that a channel wrapped across two lines.
+
+    Conservative: only when the previous line ends mid-link (no #fragment
+    yet, or clearly incomplete ending) and the next line is a single
+    URI-looking token that does not start a new link/message."""
+    lines = (text or "").splitlines()
+    if len(lines) < 2:
+        return text or ""
+    out = [lines[0]]
+    for line in lines[1:]:
+        prev = out[-1].rstrip()
+        nxt = line.strip()
+        join = False
+        if prev and nxt and not any(c.isspace() for c in nxt):
+            low_prev, low_nxt = prev.lower(), nxt.lower()
+            last_token = prev.split()[-1] if prev.split() else ""
+            if ("://" in last_token and "#" not in last_token
+                    and not low_nxt.startswith(_LINK_SCHEMES)
+                    and re.fullmatch(r"[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", nxt)):
+                if prev.endswith(("@", "=", "?", "&", "/", ".", "-", "_", ":")):
+                    join = True
+                elif any(c in nxt for c in ".:/?&=#%"):
+                    join = True
+                elif low_prev.rsplit("://", 1)[0].endswith(("vmess", "ss")) \
+                        and len(nxt) >= 8 \
+                        and re.fullmatch(r"[A-Za-z0-9+/=_\-]+", nxt):
+                    join = True
+        if join:
+            out[-1] = prev + nxt
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _clean_extracted_link(u: str) -> str:
+    """Strip markdown/punctuation a channel wrapped around the link
+    (literal **bold**, parentheses, trailing dots) without touching the
+    link itself."""
+    u = (u or "").strip().strip("`'\"<>*(")
+    u = u.rstrip("`.,;)]}»\"'*")
+    # a closing paren that belongs to the sentence, not the fragment
+    while u.endswith(")") and u.count("(") < u.count(")"):
+        u = u[:-1].rstrip("`.,;]}»\"'*")
+    return u
+
+
 async def extract_links_from_message(message):
     """Extract V2Ray/proxy URIs from message text, caption, code blocks, entities."""
     links = set()
@@ -1792,8 +1856,12 @@ async def extract_links_from_message(message):
 
 
     text_to_scan = _normalize_config_text("\n".join(parts))
-    # Expand Telegram mono/code markdown leftovers
+    # Expand Telegram mono/code markdown leftovers. Real Telegram formatting
+    # (mono/code/bold/italic/spoiler) is entity-based: raw_text already holds
+    # the plain link, so the regex scan below reads all of those forms, and
+    # findall picks up every config when several share one message.
     text_to_scan = text_to_scan.replace("```", "\n").replace("`", " ")
+    text_to_scan = _join_wrapped_links(text_to_scan)
     links.update(re.findall(V2RAY_REGEX, text_to_scan))
     links.update(re.findall(PROXY_REGEX, text_to_scan))
     try:
@@ -1850,11 +1918,25 @@ async def extract_links_from_message(message):
                         links.add(piece.split()[0].rstrip('`.,;)]}»"\''))
             except (TypeError, IndexError, Exception):
                 continue
+    # Inline-keyboard buttons sometimes carry the proxy/config link.
+    try:
+        for row in (getattr(message, "buttons", None) or []):
+            for btn in (row or []):
+                url = getattr(btn, "url", None) or ""
+                if url:
+                    links.update(re.findall(V2RAY_REGEX, url))
+                    links.update(re.findall(PROXY_REGEX, url))
+                    if url.lower().startswith(_LINK_SCHEMES):
+                        links.add(url)
+    except Exception:
+        pass
     out = []
     for u in links:
         if not u:
             continue
-        u = u.strip()
+        u = _clean_extracted_link(u)
+        if not u:
+            continue
         if u.lower().startswith("hy2://"):
             u = "hysteria2://" + u[6:]
         out.append(u)
@@ -5854,10 +5936,15 @@ async def handle_latest_configs(request):
     path = _backup_file_path(TXT_CONFIG_BACKUP_FILE)
     try:
         if (not os.path.exists(path)) or os.path.getsize(path) < 1024:
-            if not hourly_txt_backup_configs:
-                _rebuild_subscription_pool_from_db()
-            else:
+            # Meta-only file: rebuild from DB regardless of the in-memory
+            # pool (pool may hold links that all get filtered, or another
+            # process may have clobbered the file).
+            _rebuild_subscription_pool_from_db()
+            if (not os.path.exists(path)) or os.path.getsize(path) < 1024:
                 _refresh_latest_configs_file()
+        logging.info(
+            f"subscription served: {os.path.getsize(path) if os.path.exists(path) else 0} bytes, "
+            f"pool={len(hourly_txt_backup_configs)}")
     except Exception:
         pass
     if not os.path.exists(path):

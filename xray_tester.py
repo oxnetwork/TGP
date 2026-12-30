@@ -14,6 +14,7 @@ import os
 import random
 import re
 import shutil
+import subprocess
 import tempfile
 from typing import Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
@@ -186,6 +187,19 @@ def _clean_fp(fp: str) -> str:
     return fp if fp in _VALID_FP else "chrome"
 
 
+_VMESS_CIPHERS = {"auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero"}
+
+
+def _clean_vmess_cipher(scy) -> str:
+    """vmess user security is a cipher, not the transport security.
+
+    Some channels put scy="tls" in the vmess JSON; passing that through
+    makes sing-box refuse the config ('unsupported security type: tls',
+    seen in the 2026-12-30 log) and Xray reject it too."""
+    scy = str(scy or "").strip().lower()
+    return scy if scy in _VMESS_CIPHERS else "auto"
+
+
 def _norm_network(net: str) -> str:
     net = (net or "tcp").lower().strip()
     if net in ("websocket",):
@@ -253,7 +267,7 @@ def _vmess_to_outbound(link: str) -> Optional[dict]:
         "settings": {"vnext": [{
             "address": add, "port": port,
             "users": [{"id": uuid, "alterId": aid,
-                       "security": cfg.get("scy") or "auto"}],
+                       "security": _clean_vmess_cipher(cfg.get("scy"))}],
         }]},
         "streamSettings": stream,
     }
@@ -292,7 +306,11 @@ def _vless_to_outbound(link: str) -> Optional[dict]:
             enc = "none"
     user = {"id": uuid, "encryption": enc or "none"}
     flow = (q.get("flow") or "").strip()
-    if flow:
+    # XTLS flow is only valid on raw TCP + TLS/Reality; channels often copy
+    # flow=xtls-rprx-vision onto ws/grpc/xhttp links, which makes Xray
+    # refuse the whole test config (core_config_error) even though the
+    # server itself may be fine.
+    if flow and network == "tcp" and security in ("tls", "reality"):
         user["flow"] = flow
 
     return {
@@ -541,19 +559,31 @@ async def _run_core_test(binary, cfg: dict, cfg_name: str, timeout: float, core:
         with open(cfg_path, "w", encoding="utf-8") as f:
             json.dump(cfg, f)
         err_f = open(err_path, "wb")
+        # Xray writes its log (incl. config errors) to STDOUT, sing-box to
+        # stderr; capture both or the failure detail is empty (the flood of
+        # 'xray core_config_error:' with nothing after the colon).
         proc = await asyncio.create_subprocess_exec(
             binary, "run", "-c", cfg_path,
-            stdout=asyncio.subprocess.DEVNULL, stderr=err_f)
+            stdout=err_f, stderr=asyncio.subprocess.STDOUT)
         if not await _wait_socks_ready(int(socks_port), proc, timeout=3.0):
             if proc.returncode is not None:
                 tail = ""
                 try:
                     err_f.flush()
                     with open(err_path, encoding="utf-8", errors="ignore") as f:
-                        tail = (f.read() or "").strip().splitlines()[-1][:220]
+                        lines = [ln.strip() for ln in (f.read() or "").splitlines()
+                                 if ln.strip()]
+                    tail = " | ".join(lines[-3:])[:500]
                 except Exception:
                     pass
-                logger.warning("%s core_config_error: %s", core, tail)
+                ob = (cfg.get("outbounds") or [{}])[0]
+                st = ob.get("streamSettings") or {}
+                summary = "%s/%s/%s" % (
+                    ob.get("protocol") or ob.get("type") or "?",
+                    st.get("network") or (ob.get("transport") or {}).get("type") or "tcp",
+                    st.get("security") or ("tls" if (ob.get("tls") or {}).get("enabled") else "none"))
+                logger.warning("%s core_config_error [%s] exit=%s: %s",
+                               core, summary, proc.returncode, tail or "(no output)")
                 return False, -1, "core_config_error"
             return False, -1, "core_start_timeout"
         t_limit = max(3.0, min(float(timeout), 12.0))
@@ -571,11 +601,30 @@ async def _run_core_test(binary, cfg: dict, cfg_name: str, timeout: float, core:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+_core_version_logged = set()
+
+
+def _log_core_version_once(core: str, binary: str) -> None:
+    """Log the actual core version once per boot (production /data binaries
+    can be much older than the version configs were validated against)."""
+    if core in _core_version_logged:
+        return
+    _core_version_logged.add(core)
+    try:
+        r = subprocess.run([binary, "version"], capture_output=True,
+                           text=True, timeout=5)
+        first = ((r.stdout or r.stderr or "").strip().splitlines() or ["?"])[0]
+        logger.info("%s core version: %s (%s)", core, first[:160], binary)
+    except Exception as e:
+        logger.info("%s core version: unknown (%s)", core, e)
+
+
 async def test_with_xray_detailed(link: str, timeout: float = 8.0):
     """Returns (is_online, ping_ms, reason)."""
     xray_bin = find_xray_binary()
     if not xray_bin:
         return False, -1, "core_unavailable"
+    _log_core_version_once("xray", xray_bin)
     outbound = share_link_to_outbound(link)
     if not outbound:
         return False, -1, "unparseable"
@@ -641,7 +690,7 @@ def _xray_outbound_to_singbox(outbound: dict) -> Optional[dict]:
         out.update({
             "type": "vmess",
             "uuid": users.get("id"),
-            "security": users.get("security") or "auto",
+            "security": _clean_vmess_cipher(users.get("security")),
             "alter_id": int(users.get("alterId") or 0),
         })
     elif proto == "trojan":
@@ -748,6 +797,7 @@ async def test_with_singbox_detailed(link: str, timeout: float = 8.0):
     sb = find_singbox_binary()
     if not sb:
         return False, -1, "core_unavailable"
+    _log_core_version_once("singbox", sb)
     xout = share_link_to_outbound(link)
     if not xout:
         return False, -1, "unparseable"
