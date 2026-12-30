@@ -16,7 +16,7 @@ log = logging.getLogger(__name__)
 MAHSA_API_BASE = os.environ.get(
     "MAHSA_API_BASE", "https://www.mahsaserver.com/backend/api/v1"
 ).rstrip("/")
-DEFAULT_TOKEN = os.environ.get("MAHSA_API_TOKEN", "")
+DEFAULT_TOKEN = (os.environ.get("MAHSA_API_TOKEN") or "").strip()  # v9.22: env only, no hardcoded token
 
 
 def _headers(token: str) -> Dict[str, str]:

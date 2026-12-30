@@ -21,7 +21,7 @@ log = logging.getLogger(__name__)
 
 _panel_password: str = ""
 _panel_password_exp: float = 0.0
-_SESSION_SECRET = os.environ.get("PANEL_SESSION_SECRET") or secrets.token_hex(32)
+_SESSION_SECRET = (os.environ.get("PANEL_SESSION_SECRET") or __import__("secrets").token_hex(32))
 _SESSION_TTL = int(os.environ.get("PANEL_SESSION_TTL", "3600"))
 _OTP_TTL = int(os.environ.get("PANEL_OTP_TTL", "60"))  # seconds
 _notify_login: Optional[Callable] = None  # async (ip, ok, detail)

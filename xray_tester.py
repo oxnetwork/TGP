@@ -45,9 +45,134 @@ def xray_available() -> bool:
 
 
 def _b64decode_padded(data: str) -> bytes:
-    data = data.strip()
-    pad = (-len(data)) % 4
-    return base64.b64decode(data + ("=" * pad))
+    """Tolerant base64: urlsafe alphabet, missing padding, whitespace."""
+    t = re.sub(r"\s+", "", str(data or "")).replace("-", "+").replace("_", "/")
+    t += "=" * (-len(t) % 4)
+    return base64.b64decode(t)
+
+
+def decode_vmess_cfg(link: str):
+    """vmess:// -> dict|None. Tolerates #fragment, urlsafe b64 and the common
+    broken JSON from channels with empty values ("fp":, / "alpn":})."""
+    try:
+        raw = str(link or "")[8:].split("#")[0].split("?")[0].strip()
+        text = _b64decode_padded(raw).decode("utf-8", "ignore").strip()
+        try:
+            cfg = json.loads(text)
+        except Exception:
+            repaired = re.sub(r':\s*([,}])', r':""\1', text)
+            repaired = re.sub(r',\s*([}])', r'\1', repaired)
+            cfg = json.loads(repaired)
+        return cfg if isinstance(cfg, dict) else None
+    except Exception:
+        return None
+
+
+_VALID_FP = {"chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq",
+             "random", "randomized", "chrome_psk", "chrome_psk_shuffle",
+             "chrome_padding_psk_shuffle", "chrome_pq", "chrome_pq_psk", "unsafe"}
+
+
+def _is_ip(host: str) -> bool:
+    return bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host or "")) or ":" in (host or "")
+
+
+def _tls_settings(sni, host, add, fp, alpn):
+    """TLS settings valid on Xray v26: allowInsecure was removed there, so it
+    is never emitted. Invalid fingerprints (which make the core refuse to
+    start: 'unknown fingerprint') fall back to chrome."""
+    server_name = (sni or host or "").strip()
+    if not server_name and add and not _is_ip(str(add)):
+        server_name = str(add)
+    tls = {"fingerprint": _clean_fp(fp)}
+    if server_name:
+        tls["serverName"] = server_name
+    if alpn:
+        vals = [x.strip() for x in str(alpn).split(",") if x.strip()]
+        if vals:
+            tls["alpn"] = vals
+    return tls
+
+
+_XHTTP_EXTRA_KEYS = {
+    "noSSEHeader", "xPaddingBytes", "xPaddingObfsMode", "xPaddingKey",
+    "xPaddingHeader", "xPaddingPlacement", "xPaddingMethod",
+    "uplinkHTTPMethod", "sessionPlacement", "sessionKey", "seqPlacement",
+    "seqKey", "uplinkDataPlacement", "uplinkDataKey", "uplinkChunkSize",
+    "scMaxEachPostBytes", "scMinPostsIntervalMs", "scMaxBufferedPosts",
+    "scStreamUpServerSecs", "xmux",
+}
+
+
+def _xhttp_settings(path, host, mode, extra_raw=""):
+    mode = (mode or "auto").strip().lower()
+    if mode not in ("auto", "stream-one", "stream-up", "packet-up"):
+        mode = "auto"
+    xhs = {"path": path or "/", "mode": mode}
+    if host:
+        xhs["host"] = host
+    extra_raw = (extra_raw or "").strip()
+    if extra_raw:
+        try:
+            extra_obj = json.loads(extra_raw)
+            if isinstance(extra_obj, dict):
+                # Whitelist: unknown/invalid extra keys make Xray refuse the
+                # whole config (verified with xray run -test on v26.3.27).
+                for k, v in extra_obj.items():
+                    if k in _XHTTP_EXTRA_KEYS and isinstance(v, (str, int, bool, dict)):
+                        xhs[k] = v
+        except Exception:
+            pass
+    return xhs
+
+
+def _stream_settings(network, security, *, path="/", host="", sni="", add="",
+                     fp="", alpn="", header_type="", service_name="",
+                     mode="", extra="", pbk="", sid="", spx=""):
+    """Build streamSettings shared by vmess/vless/trojan (v9.22).
+
+    h2/http transport was removed from Xray v26 -> map to xhttp stream-one.
+    """
+    network = _norm_network(network)
+    if network == "h2":
+        network = "xhttp"
+        mode = mode or "stream-one"
+    stream = {"network": network, "security": security}
+    eff_host = (host or sni or (add if add and not _is_ip(str(add)) else "") or "")
+    if network == "ws":
+        stream["wsSettings"] = {"path": path or "/",
+                                "headers": {"Host": eff_host} if eff_host else {}}
+    elif network == "grpc":
+        gs = {"serviceName": service_name or path or ""}
+        if eff_host:
+            gs["authority"] = eff_host
+        if mode == "multi":
+            gs["multiMode"] = True
+        stream["grpcSettings"] = gs
+    elif network == "xhttp":
+        stream["xhttpSettings"] = _xhttp_settings(path, eff_host, mode, extra)
+    elif network == "httpupgrade":
+        stream["httpupgradeSettings"] = {"path": path or "/", "host": eff_host}
+    elif network == "tcp":
+        ht = (header_type or "none").lower()
+        if ht == "http":
+            stream["tcpSettings"] = {"header": {"type": "http", "request": {
+                "path": [path or "/"],
+                "headers": {"Host": [eff_host]} if eff_host else {},
+            }}}
+        elif ht not in ("none", ""):
+            stream["tcpSettings"] = {"header": {"type": ht}}
+    if security == "tls":
+        stream["tlsSettings"] = _tls_settings(sni, host, add, fp, alpn)
+    elif security == "reality":
+        stream["realitySettings"] = {
+            "serverName": (sni or host or add or ""),
+            "fingerprint": _clean_fp(fp),
+            "publicKey": pbk,
+            "shortId": sid or "",
+            "spiderX": spx or "",
+        }
+    return stream
 
 
 def _parse_qs_flat(query: str) -> dict:
@@ -56,10 +181,9 @@ def _parse_qs_flat(query: str) -> dict:
 
 
 def _clean_fp(fp: str) -> str:
-    fp = (fp or "").strip()
-    if not fp or fp in ("None", "null", "undefined"):
-        return "chrome"
-    return fp
+    fp = str(fp or "").strip().lower()
+    # Xray refuses to start on unknown fingerprint values (verified v26.3.27).
+    return fp if fp in _VALID_FP else "chrome"
 
 
 def _norm_network(net: str) -> str:
@@ -95,71 +219,44 @@ def share_link_to_outbound(link: str) -> Optional[dict]:
 
 
 def _vmess_to_outbound(link: str) -> Optional[dict]:
-    raw = link[8:]
-    cfg = json.loads(_b64decode_padded(raw.split("?")[0]).decode("utf-8", "ignore"))
-    add = cfg.get("add") or cfg.get("host")
-    port = int(cfg.get("port") or 0)
-    uuid = cfg.get("id")
-    if not add or not port or not uuid:
+    cfg = decode_vmess_cfg(link)
+    if not cfg:
         return None
-
-    network = _norm_network(cfg.get("net") or "tcp")
-    security = (cfg.get("tls") or "").lower()
-    if security in ("tls", "reality"):
-        sec = security
-    else:
-        sec = "none"
-
-    stream = {"network": network, "security": sec if sec != "none" else "none"}
-    if network == "ws":
-        stream["wsSettings"] = {
-            "path": cfg.get("path") or "/",
-            "headers": {"Host": cfg.get("host") or cfg.get("sni") or add},
-        }
-    if network == "grpc":
-        stream["grpcSettings"] = {"serviceName": cfg.get("path") or cfg.get("serviceName") or ""}
-    if network == "tcp":
-        header_type = (cfg.get("type") or "none").lower()
-        if header_type and header_type not in ("none", ""):
-            stream["tcpSettings"] = {"header": {"type": header_type}}
-    if sec == "tls":
-        stream["tlsSettings"] = {
-            "serverName": cfg.get("sni") or cfg.get("host") or add,
-            "fingerprint": _clean_fp(cfg.get("fp")),
-            "allowInsecure": str(cfg.get("allowInsecure") or cfg.get("ain") or "0") in ("1", "true", "True"),
-        }
-        if cfg.get("alpn"):
-            stream["tlsSettings"]["alpn"] = [x.strip() for x in str(cfg.get("alpn")).split(",") if x.strip()]
-    if sec == "reality":
-        pbk = cfg.get("pbk") or ""
-        sni = cfg.get("sni") or cfg.get("host") or add
-        if not pbk:
-            return None
-        stream["realitySettings"] = {
-            "serverName": sni,
-            "fingerprint": _clean_fp(cfg.get("fp")),
-            "publicKey": pbk,
-            "shortId": cfg.get("sid") or "",
-            "spiderX": cfg.get("spx") or "",
-        }
-
+    add = cfg.get("add") or cfg.get("host")
+    try:
+        port = int(cfg.get("port") or 0)
+    except Exception:
+        return None
+    uuid = str(cfg.get("id") or "").strip()
+    if not add or not (0 < port <= 65535) or not uuid:
+        return None
+    security = str(cfg.get("tls") or "").lower()
+    sec = security if security in ("tls", "reality") else "none"
+    if sec == "reality" and not cfg.get("pbk"):
+        return None
+    try:
+        aid = int(cfg.get("aid") or 0)
+    except Exception:
+        aid = 0
+    stream = _stream_settings(
+        cfg.get("net") or "tcp", sec,
+        path=cfg.get("path") or "/", host=cfg.get("host") or "",
+        sni=cfg.get("sni") or "", add=add, fp=cfg.get("fp"),
+        alpn=cfg.get("alpn"), header_type=cfg.get("type") or "none",
+        service_name=cfg.get("serviceName") or "", mode=cfg.get("mode") or "",
+        extra=cfg.get("extra") or "", pbk=cfg.get("pbk") or "",
+        sid=cfg.get("sid") or "", spx=cfg.get("spx") or "",
+    )
     return {
         "tag": "proxy",
         "protocol": "vmess",
-        "settings": {
-            "vnext": [{
-                "address": add,
-                "port": port,
-                "users": [{
-                    "id": uuid,
-                    "alterId": int(cfg.get("aid") or 0),
-                    "security": cfg.get("scy") or "auto",
-                }],
-            }]
-        },
+        "settings": {"vnext": [{
+            "address": add, "port": port,
+            "users": [{"id": uuid, "alterId": aid,
+                       "security": cfg.get("scy") or "auto"}],
+        }]},
         "streamSettings": stream,
     }
-
 
 def _vless_to_outbound(link: str) -> Optional[dict]:
     u = urlparse(link)
@@ -175,73 +272,18 @@ def _vless_to_outbound(link: str) -> Optional[dict]:
     if security not in ("none", "tls", "reality"):
         security = "none"
 
-    stream = {"network": network, "security": security}
-    if network == "ws":
-        stream["wsSettings"] = {
-            "path": q.get("path") or "/",
-            "headers": {"Host": q.get("host") or q.get("sni") or host},
-        }
-    if network == "grpc":
-        stream["grpcSettings"] = {
-            "serviceName": q.get("serviceName") or q.get("path") or "",
-            "multiMode": q.get("mode") == "multi",
-        }
-    if network in ("xhttp", "splithttp"):
-        stream["network"] = "xhttp"
-        xhs = {
-            "path": q.get("path") or "/",
-            "host": q.get("host") or q.get("sni") or host,
-            "mode": q.get("mode") or "auto",
-        }
-        # optional extra JSON (padding / obfs flags from clients)
-        extra_raw = (q.get("extra") or "").strip()
-        if extra_raw:
-            try:
-                import json as _json
-                extra_obj = _json.loads(extra_raw)
-                if isinstance(extra_obj, dict):
-                    xhs.update(extra_obj)
-            except Exception:
-                pass
-        stream["xhttpSettings"] = xhs
-    if network == "httpupgrade":
-        stream["network"] = "httpupgrade"
-        stream["httpupgradeSettings"] = {
-            "path": q.get("path") or "/",
-            "host": q.get("host") or q.get("sni") or host,
-        }
-    if network == "tcp":
-        header_type = (q.get("headerType") or "none").lower()
-        if header_type and header_type not in ("none", ""):
-            stream["tcpSettings"] = {"header": {"type": header_type}}
-    if network == "h2":
-        stream["httpSettings"] = {
-            "path": q.get("path") or "/",
-            "host": [q.get("host") or q.get("sni") or host],
-        }
-
-    if security == "tls":
-        stream["tlsSettings"] = {
-            "serverName": q.get("sni") or host,
-            "fingerprint": _clean_fp(q.get("fp")),
-            "allowInsecure": q.get("allowInsecure") in ("1", "true", "True") or q.get("insecure") in ("1", "true", "True"),
-        }
-        if q.get("alpn"):
-            stream["tlsSettings"]["alpn"] = [x.strip() for x in q["alpn"].split(",") if x.strip()]
-
-    if security == "reality":
-        pbk = (q.get("pbk") or "").strip()
-        sni = (q.get("sni") or q.get("host") or host or "").strip()
-        if not pbk or not sni:
-            logger.debug("reality missing pbk/sni — skip xray test")
-            return None
-        stream["realitySettings"] = {
-            "serverName": sni,
-            "fingerprint": _clean_fp(q.get("fp")),
-            "publicKey": pbk,
-            "shortId": q.get("sid") or "",
-            "spiderX": q.get("spx") or "",
-        }
+    if security == "reality" and not (q.get("pbk") or "").strip():
+        logger.debug("reality missing pbk — skip xray test")
+        return None
+    stream = _stream_settings(
+        network, security,
+        path=q.get("path") or "/", host=q.get("host") or "",
+        sni=q.get("sni") or "", add=host, fp=q.get("fp"), alpn=q.get("alpn"),
+        header_type=q.get("headerType") or "none",
+        service_name=q.get("serviceName") or "", mode=q.get("mode") or "",
+        extra=q.get("extra") or "", pbk=(q.get("pbk") or "").strip(),
+        sid=q.get("sid") or "", spx=q.get("spx") or "",
+    )
 
     enc = (q.get("encryption") or "none").strip()
     # Post-quantum / experimental encryption values may break older cores during test
@@ -273,32 +315,17 @@ def _trojan_to_outbound(link: str) -> Optional[dict]:
     security = (q.get("security") or "tls").lower()
     if security not in ("tls", "reality", "none"):
         security = "tls"
-    stream = {"network": network, "security": security}
-    if network == "ws":
-        stream["wsSettings"] = {
-            "path": q.get("path") or "/",
-            "headers": {"Host": q.get("host") or q.get("sni") or host},
-        }
-    if network == "grpc":
-        stream["grpcSettings"] = {"serviceName": q.get("serviceName") or q.get("path") or ""}
-    if security == "tls":
-        stream["tlsSettings"] = {
-            "serverName": q.get("sni") or host,
-            "fingerprint": _clean_fp(q.get("fp")),
-            "allowInsecure": q.get("allowInsecure") in ("1", "true", "True"),
-        }
-    if security == "reality":
-        pbk = (q.get("pbk") or "").strip()
-        sni = (q.get("sni") or host).strip()
-        if not pbk:
-            return None
-        stream["realitySettings"] = {
-            "serverName": sni,
-            "fingerprint": _clean_fp(q.get("fp")),
-            "publicKey": pbk,
-            "shortId": q.get("sid") or "",
-            "spiderX": q.get("spx") or "",
-        }
+    if security == "reality" and not (q.get("pbk") or "").strip():
+        return None
+    stream = _stream_settings(
+        network, security,
+        path=q.get("path") or "/", host=q.get("host") or "",
+        sni=q.get("sni") or "", add=host, fp=q.get("fp"), alpn=q.get("alpn"),
+        header_type=q.get("headerType") or "none",
+        service_name=q.get("serviceName") or "", mode=q.get("mode") or "",
+        extra=q.get("extra") or "", pbk=(q.get("pbk") or "").strip(),
+        sid=q.get("sid") or "", spx=q.get("spx") or "",
+    )
     return {
         "tag": "proxy",
         "protocol": "trojan",
@@ -307,48 +334,82 @@ def _trojan_to_outbound(link: str) -> Optional[dict]:
     }
 
 
-def _ss_to_outbound(link: str) -> Optional[dict]:
-    raw = link[5:].split("#")[0].split("?")[0]
-    method = password = host = None
-    port = 0
+def parse_ss_link(link: str) -> Optional[dict]:
+    """Parse ss:// in all common forms; never raises.
+
+    Forms: ss://b64(method:pass)@host:port, ss://method:pass@host:port,
+    ss://b64(method:pass@host:port), and the JSON-payload form some NPVT
+    sources emit (ss://b64({"add":..,"port":..,"id"/"password":..})).
+    """
     try:
-        if "@" in raw and not raw.startswith("@"):
-            userinfo, hostport = raw.split("@", 1)
-            try:
-                decoded = _b64decode_padded(userinfo).decode()
+        raw = str(link or "")[5:].split("#")[0]
+        query = ""
+        if "?" in raw:
+            raw, query = raw.split("?", 1)
+        raw = raw.strip().rstrip("/")
+        method = password = host = None
+        port = 0
+
+        def split_hostport(hp: str):
+            hp = hp.strip().rstrip("/")
+            if hp.startswith("["):  # IPv6
+                m = re.match(r"\[([^\]]+)\]:(\d+)", hp)
+                return (m.group(1), int(m.group(2))) if m else (None, 0)
+            if ":" not in hp:
+                return None, 0
+            h, p = hp.rsplit(":", 1)
+            m = re.match(r"(\d+)", p or "")
+            return (h, int(m.group(1))) if h and m else (None, 0)
+
+        if "@" in raw:
+            userinfo, hostport = raw.rsplit("@", 1)
+            host, port = split_hostport(hostport)
+            ui = unquote(userinfo)
+            if ":" in ui and not re.fullmatch(r"[A-Za-z0-9+/=_-]+", ui.split(":")[0] + "x") is None and ui.split(":")[0].islower():
+                method, password = ui.split(":", 1)
+            else:
+                try:
+                    decoded = _b64decode_padded(ui).decode("utf-8", "ignore")
+                except Exception:
+                    decoded = ""
                 if ":" in decoded:
                     method, password = decoded.split(":", 1)
-                else:
-                    method, password = "aes-256-gcm", decoded
-            except Exception:
-                method, password = userinfo.split(":", 1) if ":" in userinfo else ("aes-256-gcm", userinfo)
-            host, port_s = hostport.rsplit(":", 1)
-            port = int(re.match(r"\d+", port_s).group(0))
+                elif ":" in ui:
+                    method, password = ui.split(":", 1)
         else:
-            decoded = _b64decode_padded(raw).decode()
-            if "@" in decoded:
-                userinfo, hostport = decoded.split("@", 1)
-                method, password = userinfo.split(":", 1)
-                host, port_s = hostport.rsplit(":", 1)
-                port = int(re.match(r"\d+", port_s).group(0))
+            decoded = _b64decode_padded(raw).decode("utf-8", "ignore").strip()
+            if decoded.startswith("{"):
+                cfg = json.loads(re.sub(r':\s*([,}])', r':""\1', decoded))
+                host = cfg.get("add") or cfg.get("host") or cfg.get("server")
+                port = int(cfg.get("port") or cfg.get("server_port") or 0)
+                method = cfg.get("method") or cfg.get("scy") or "aes-256-gcm"
+                password = cfg.get("password") or cfg.get("id") or cfg.get("pass")
+            elif "@" in decoded:
+                userinfo, hostport = decoded.rsplit("@", 1)
+                if ":" in userinfo:
+                    method, password = userinfo.split(":", 1)
+                host, port = split_hostport(hostport)
+        if not method or not password or not host or not (0 < int(port) <= 65535):
+            return None
+        return {"method": str(method).strip(), "password": str(password),
+                "host": str(host).strip(), "port": int(port)}
     except Exception as e:
         logger.warning("SS parse error: %s", e)
         return None
-    if not all([method, password, host, port]):
+
+
+def _ss_to_outbound(link: str) -> Optional[dict]:
+    info = parse_ss_link(link)
+    if not info:
         return None
     return {
         "tag": "proxy",
         "protocol": "shadowsocks",
-        "settings": {
-            "servers": [{
-                "address": host,
-                "port": int(port),
-                "method": method,
-                "password": password,
-            }]
-        },
+        "settings": {"servers": [{
+            "address": info["host"], "port": info["port"],
+            "method": info["method"], "password": info["password"],
+        }]},
     }
-
 
 def build_xray_config(outbound: dict, socks_port: int) -> dict:
     return {
@@ -386,93 +447,145 @@ async def _kill_proc(proc) -> None:
         pass
 
 
-async def test_with_xray(link: str, timeout: float = 8.0) -> Tuple[bool, int]:
-    """
-    Returns (is_online, ping_ms).
-    ping_ms = -1 on failure.
-    """
-    xray_bin = find_xray_binary()
-    if not xray_bin:
-        return False, -1
+def _free_port() -> int:
+    """Ask the OS for a free port (random ports collide under concurrency)."""
+    import socket as _socket
+    with _socket.socket() as sk:
+        sk.bind((TEST_SOCKS_HOST, 0))
+        return int(sk.getsockname()[1])
 
-    outbound = share_link_to_outbound(link)
-    if not outbound:
-        return False, -1
 
-    # unique-ish port to reduce collision under concurrency=2
-    socks_port = random.randint(19000, 45000)
-    cfg = build_xray_config(outbound, socks_port)
+async def _wait_socks_ready(port: int, proc, timeout: float = 3.0) -> bool:
+    """Wait until the core SOCKS inbound accepts connections.
 
-    tmp_dir = tempfile.mkdtemp(prefix="xray_test_")
-    cfg_path = os.path.join(tmp_dir, "config.json")
+    The old fixed 0.35s sleep raced core startup under load and produced
+    intermittent false 'core fail' results (بگیر نگیر)."""
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if proc is not None and proc.returncode is not None:
+            return False
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(TEST_SOCKS_HOST, port), timeout=0.5)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            await asyncio.sleep(0.08)
+    return False
+
+
+async def _http_via_socks(socks_port: int, t_limit: float):
+    """Returns (ok, ping_ms, reason)."""
+    try:
+        import aiohttp
+        from aiohttp_socks import ProxyConnector
+        connector = ProxyConnector.from_url(f"socks5://{TEST_SOCKS_HOST}:{socks_port}")
+        start = asyncio.get_event_loop().time()
+        async with aiohttp.ClientSession(connector=connector) as session:
+            async with session.get(
+                TEST_HTTP_URL,
+                timeout=aiohttp.ClientTimeout(total=t_limit),
+                allow_redirects=True,
+            ) as resp:
+                if resp.status in (200, 204, 301, 302, 404):
+                    ping = int((asyncio.get_event_loop().time() - start) * 1000)
+                    return True, max(ping, 1), "ok"
+                return False, -1, f"http_{resp.status}"
+    except ImportError:
+        curl = shutil.which("curl")
+        if not curl:
+            return False, -1, "core_unavailable_no_http_client"
+        start = asyncio.get_event_loop().time()
+        curl_proc = await asyncio.create_subprocess_exec(
+            curl, "-s", "-o", "/dev/null", "-w", "%{http_code}",
+            "--socks5-hostname", f"{TEST_SOCKS_HOST}:{socks_port}",
+            "--max-time", str(int(t_limit)), TEST_HTTP_URL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            stdout, _ = await asyncio.wait_for(curl_proc.communicate(), timeout=t_limit + 1)
+        except asyncio.TimeoutError:
+            try:
+                curl_proc.kill()
+            except Exception:
+                pass
+            return False, -1, "timeout"
+        code = (stdout or b"").decode().strip()
+        if code in ("200", "204", "301", "302", "404"):
+            ping = int((asyncio.get_event_loop().time() - start) * 1000)
+            return True, max(ping, 1), "ok"
+        return False, -1, "dead"
+    except asyncio.TimeoutError:
+        return False, -1, "timeout"
+    except Exception:
+        return False, -1, "dead"
+
+
+async def _run_core_test(binary, cfg: dict, cfg_name: str, timeout: float, core: str):
+    """Shared core runner. Returns (ok, ping_ms, reason).
+
+    reason distinguishes infrastructure failure (core_unavailable,
+    core_config_error, core_start_timeout) from a dead config (dead/timeout),
+    so callers never confuse 'test did not run' with 'config is alive'."""
+    socks_port = cfg["inbounds"][0].get("port") or cfg["inbounds"][0].get("listen_port")
+    tmp_dir = tempfile.mkdtemp(prefix=f"{core}_test_")
+    cfg_path = os.path.join(tmp_dir, cfg_name)
+    err_path = os.path.join(tmp_dir, "stderr.log")
     proc = None
+    err_f = None
     try:
         with open(cfg_path, "w", encoding="utf-8") as f:
             json.dump(cfg, f)
-
+        err_f = open(err_path, "wb")
         proc = await asyncio.create_subprocess_exec(
-            xray_bin, "run", "-c", cfg_path,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-
-        # short boot wait
-        await asyncio.sleep(0.35)
-        if proc.returncode is not None:
-            return False, -1
-
-        t_limit = max(3.0, min(float(timeout), 12.0))
-
-        try:
-            import aiohttp
-            from aiohttp_socks import ProxyConnector
-            connector = ProxyConnector.from_url(f"socks5://{TEST_SOCKS_HOST}:{socks_port}")
-            start = asyncio.get_event_loop().time()
-            async with aiohttp.ClientSession(connector=connector) as session:
-                async with session.get(
-                    TEST_HTTP_URL,
-                    timeout=aiohttp.ClientTimeout(total=t_limit),
-                    allow_redirects=True,
-                ) as resp:
-                    if resp.status in (200, 204, 301, 302, 404):
-                        # 404 from generate_204 still means tunnel worked on some nets
-                        ping = int((asyncio.get_event_loop().time() - start) * 1000)
-                        return True, max(ping, 1)
-                    return False, -1
-        except ImportError:
-            curl = shutil.which("curl")
-            if not curl:
-                return False, -1
-            start = asyncio.get_event_loop().time()
-            curl_proc = await asyncio.create_subprocess_exec(
-                curl, "-s", "-o", "/dev/null", "-w", "%{http_code}",
-                "--socks5-hostname", f"{TEST_SOCKS_HOST}:{socks_port}",
-                "--max-time", str(int(t_limit)),
-                TEST_HTTP_URL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            try:
-                stdout, _ = await asyncio.wait_for(curl_proc.communicate(), timeout=t_limit + 1)
-            except asyncio.TimeoutError:
+            binary, "run", "-c", cfg_path,
+            stdout=asyncio.subprocess.DEVNULL, stderr=err_f)
+        if not await _wait_socks_ready(int(socks_port), proc, timeout=3.0):
+            if proc.returncode is not None:
+                tail = ""
                 try:
-                    curl_proc.kill()
+                    err_f.flush()
+                    with open(err_path, encoding="utf-8", errors="ignore") as f:
+                        tail = (f.read() or "").strip().splitlines()[-1][:220]
                 except Exception:
                     pass
-                return False, -1
-            code = (stdout or b"").decode().strip()
-            if code in ("200", "204", "301", "302", "404"):
-                ping = int((asyncio.get_event_loop().time() - start) * 1000)
-                return True, max(ping, 1)
-            return False, -1
-        except Exception:
-            return False, -1
+                logger.warning("%s core_config_error: %s", core, tail)
+                return False, -1, "core_config_error"
+            return False, -1, "core_start_timeout"
+        t_limit = max(3.0, min(float(timeout), 12.0))
+        return await _http_via_socks(int(socks_port), t_limit)
+    except Exception as e:
+        logger.warning("%s core_error: %s", core, e)
+        return False, -1, "core_error"
     finally:
         await _kill_proc(proc)
         try:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if err_f:
+                err_f.close()
         except Exception:
             pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+async def test_with_xray_detailed(link: str, timeout: float = 8.0):
+    """Returns (is_online, ping_ms, reason)."""
+    xray_bin = find_xray_binary()
+    if not xray_bin:
+        return False, -1, "core_unavailable"
+    outbound = share_link_to_outbound(link)
+    if not outbound:
+        return False, -1, "unparseable"
+    cfg = build_xray_config(outbound, _free_port())
+    return await _run_core_test(xray_bin, cfg, "config.json", timeout, "xray")
+
+
+async def test_with_xray(link: str, timeout: float = 8.0) -> Tuple[bool, int]:
+    ok, ping, _reason = await test_with_xray_detailed(link, timeout=timeout)
+    return ok, ping
 
 
 
@@ -630,110 +743,58 @@ def build_singbox_config(outbound: dict, socks_port: int) -> dict:
     }
 
 
-async def test_with_singbox(link: str, timeout: float = 8.0) -> Tuple[bool, int]:
-    """Test share link via sing-box core. Returns (ok, ping_ms)."""
+async def test_with_singbox_detailed(link: str, timeout: float = 8.0):
+    """Returns (is_online, ping_ms, reason)."""
     sb = find_singbox_binary()
     if not sb:
-        return False, -1
+        return False, -1, "core_unavailable"
     xout = share_link_to_outbound(link)
     if not xout:
-        return False, -1
+        return False, -1, "unparseable"
     outbound = _xray_outbound_to_singbox(xout)
     if not outbound:
-        return False, -1
+        return False, -1, "unparseable"
+    cfg = build_singbox_config(outbound, _free_port())
+    return await _run_core_test(sb, cfg, "config.json", timeout, "singbox")
 
-    socks_port = random.randint(19000, 45000)
-    cfg = build_singbox_config(outbound, socks_port)
-    tmp_dir = tempfile.mkdtemp(prefix="singbox_test_")
-    cfg_path = os.path.join(tmp_dir, "config.json")
-    proc = None
-    try:
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump(cfg, f)
 
-        proc = await asyncio.create_subprocess_exec(
-            sb, "run", "-c", cfg_path,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        await asyncio.sleep(0.4)
-        if proc.returncode is not None:
-            return False, -1
+async def test_with_singbox(link: str, timeout: float = 8.0) -> Tuple[bool, int]:
+    ok, ping, _reason = await test_with_singbox_detailed(link, timeout=timeout)
+    return ok, ping
 
-        t_limit = max(3.0, min(float(timeout), 12.0))
-        try:
-            import aiohttp
-            from aiohttp_socks import ProxyConnector
-            connector = ProxyConnector.from_url(f"socks5://{TEST_SOCKS_HOST}:{socks_port}")
-            start = asyncio.get_event_loop().time()
-            async with aiohttp.ClientSession(connector=connector) as session:
-                async with session.get(
-                    TEST_HTTP_URL,
-                    timeout=aiohttp.ClientTimeout(total=t_limit),
-                    allow_redirects=True,
-                ) as resp:
-                    if resp.status in (200, 204, 301, 302, 404):
-                        ping = int((asyncio.get_event_loop().time() - start) * 1000)
-                        return True, max(ping, 1)
-                    return False, -1
-        except ImportError:
-            curl = shutil.which("curl")
-            if not curl:
-                return False, -1
-            start = asyncio.get_event_loop().time()
-            curl_proc = await asyncio.create_subprocess_exec(
-                curl, "-s", "-o", "/dev/null", "-w", "%{http_code}",
-                "--socks5-hostname", f"{TEST_SOCKS_HOST}:{socks_port}",
-                "--max-time", str(int(t_limit)),
-                TEST_HTTP_URL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            try:
-                stdout, _ = await asyncio.wait_for(curl_proc.communicate(), timeout=t_limit + 1)
-            except asyncio.TimeoutError:
-                try:
-                    curl_proc.kill()
-                except Exception:
-                    pass
-                return False, -1
-            code = (stdout or b"").decode().strip()
-            if code in ("200", "204", "301", "302", "404"):
-                ping = int((asyncio.get_event_loop().time() - start) * 1000)
-                return True, max(ping, 1)
-            return False, -1
-        except Exception:
-            return False, -1
-    finally:
-        await _kill_proc(proc)
-        try:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-        except Exception:
-            pass
+async def test_with_core_detailed(link: str, timeout: float = 8.0, method: str = "auto"):
+    """method: xray | singbox | auto. Returns (ok, ping_ms, reason).
+
+    auto tries each available core once (the old code re-ran Xray a second
+    time). A config is online only if a core actually carried traffic."""
+    method = (method or "auto").lower().strip()
+    if method == "xray":
+        return await test_with_xray_detailed(link, timeout=timeout)
+    if method == "singbox":
+        return await test_with_singbox_detailed(link, timeout=timeout)
+    reasons = []
+    if xray_available():
+        ok, ping, reason = await test_with_xray_detailed(link, timeout=timeout)
+        if ok:
+            return ok, ping, reason
+        reasons.append(reason)
+    if singbox_available():
+        ok, ping, reason = await test_with_singbox_detailed(link, timeout=timeout)
+        if ok:
+            return ok, ping, reason
+        reasons.append(reason)
+    if not reasons:
+        return False, -1, "core_unavailable"
+    # Prefer the most informative reason.
+    for pref in ("core_config_error", "unparseable", "timeout", "dead"):
+        if pref in reasons:
+            return False, -1, pref
+    return False, -1, reasons[-1]
 
 
 async def test_with_core(link: str, timeout: float = 8.0, method: str = "auto") -> Tuple[bool, int]:
-    """method: xray | singbox | auto | tcp (tcp handled by caller)."""
-    method = (method or "auto").lower().strip()
-    if method == "xray":
-        return await test_with_xray(link, timeout=timeout)
-    if method == "singbox":
-        return await test_with_singbox(link, timeout=timeout)
-    # auto: try preferred available cores
-    if xray_available():
-        ok, ping = await test_with_xray(link, timeout=timeout)
-        if ok:
-            return ok, ping
-    if singbox_available():
-        ok, ping = await test_with_singbox(link, timeout=timeout)
-        if ok:
-            return ok, ping
-    if xray_available():
-        return await test_with_xray(link, timeout=timeout)
-    if singbox_available():
-        return await test_with_singbox(link, timeout=timeout)
-    return False, -1
-
+    ok, ping, _reason = await test_with_core_detailed(link, timeout=timeout, method=method)
+    return ok, ping
 
 async def test_with_tcp(ip: str, port: int, timeout: float = 2.0) -> Tuple[bool, int]:
     if not ip or not port:

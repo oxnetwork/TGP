@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 # ---------------------------------------------------------------------------
-# V2Ray & Proxy Extractor Bot (Phoenix Edition - v9.16 - FileHash/SmartCap/SourcesBackup)
+# V2Ray & Proxy Extractor Bot (Phoenix Edition - v9.22 - FileHash/SmartCap/SourcesBackup)
 # Author: Gemini (Modified by user request)
 # Description: Version 9.12 adds a robust system for processing .txt files
 #              from dedicated source channels, complete with a processing queue
@@ -78,14 +78,13 @@ try:
     GITHUB_SYNC_AVAILABLE = True
 except Exception:
     sync_to_github = None
+    GITHUB_SYNC_AVAILABLE = False
 
 try:
     from check_host_client import check_host_async
 except Exception:
     async def check_host_async(*a, **k):
         return False, "module_missing"
-
-    GITHUB_SYNC_AVAILABLE = False
 
 try:
     import auto_update
@@ -121,14 +120,27 @@ except Exception:
 # --- CONFIGURATION ---
 # Values are loaded from Environment Variables (recommended for Railway).
 # Fallback values are provided for local testing.
-API_ID = int(os.environ.get("API_ID", "28137320"))
-API_HASH = os.environ.get("API_HASH", "fd3379ea20aa8b8826a8badf8fa18a3d")
-ADMIN_USER_ID = int(os.environ.get("ADMIN_USER_ID", "6271667194"))
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "7376590621:AAGB1KxqLJCosbpg6mwIi_zfLFjKpYYYIcQ")
-BOT_TOKEN_2 = os.environ.get("BOT_TOKEN_2", "5930432125:AAFxbSwjzkq1LM6Y_URciVKvDYpKiKhBZ-c")
-SELF_SESSION_STRING = os.environ.get("SELF_SESSION_STRING", "1BJWap1sBu3MX073pRMY67aAEcRMBdYLHVULxUKOrwO-8FXLUGBE1AAx--uQhRzy5c1eqvXAPabkk639-jeiZdK05kqrGXN9-hyiH2yEcFjh_esbLDkG7iMEODVM796qa24twM5OKUwIT1t8AHKySV6kVThJzSKvB_EFgoHKhbZOR0_zaWDogfswkFmnLd1c37X1RTNdLIe5OwLdA4xnKYDxhvELXKJ4dYNEF3CuklyabEQ_BSx5cOpCCosk-5AOMjLZYcWP8y51Fh4H_xIW_q7LS85wLGrV9DtpXF66H8ma22ELUNmi1aIZx5AXRKNJmyXiSmSXSyQJ4HFVTarw21JxF5Cxcj3w=")
-IPINFO_TOKEN = os.environ.get("IPINFO_TOKEN", "1fc06ca18c27f1")
-WEB_SECRET_PATH = os.environ.get("WEB_SECRET_PATH", "phoenix")  # used in URL: /phoenix/latest_configs.txt
+# SECURITY (v9.22): no hardcoded secrets. Required env vars must be set
+# (Railway Variables / .env); the bot refuses to start without them.
+_REQUIRED_ENV = ["API_ID", "API_HASH", "ADMIN_USER_ID", "BOT_TOKEN", "BOT_TOKEN_2", "SELF_SESSION_STRING"]
+_missing_env = [k for k in _REQUIRED_ENV if not (os.environ.get(k) or "").strip()]
+if _missing_env:
+    raise SystemExit(
+        "❌ متغیرهای محیطی لازم تنظیم نشده‌اند / Missing required environment variables: "
+        + ", ".join(_missing_env)
+        + "\nآن‌ها را در Railway Variables یا فایل .env تنظیم کنید (نام‌ها در .env.example)."
+    )
+API_ID = int(os.environ["API_ID"])
+API_HASH = os.environ["API_HASH"].strip()
+ADMIN_USER_ID = int(os.environ["ADMIN_USER_ID"])
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
+BOT_TOKEN_2 = os.environ["BOT_TOKEN_2"].strip()
+SELF_SESSION_STRING = os.environ["SELF_SESSION_STRING"].strip()
+IPINFO_TOKEN = (os.environ.get("IPINFO_TOKEN") or "").strip()  # optional
+import secrets as _secrets
+WEB_SECRET_PATH = (os.environ.get("WEB_SECRET_PATH") or "").strip().strip("/") or _secrets.token_urlsafe(18)
+if not (os.environ.get("WEB_SECRET_PATH") or "").strip():
+    print(f"[security] WEB_SECRET_PATH not set; generated random path for this boot: /{WEB_SECRET_PATH}/latest_configs.txt", flush=True)
 # --- END CONFIGURATION ---
 
 # --- ثابت‌ها ---
@@ -407,8 +419,10 @@ def _write_subscription_txt(path: str, links: list, kind: str = "config") -> int
         d = os.path.dirname(path)
         if d:
             os.makedirs(d, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
+        tmp_path = path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(content)
+        os.replace(tmp_path, path)  # atomic: readers never see a partial file
     except Exception as e:
         logging.error(f"❌ write subscription {path}: {e}")
         return 0
@@ -518,7 +532,7 @@ def _refresh_latest_proxies_file():
 
 
 CUSTOM_FONT_FILE = 'arial.ttf'
-CURRENT_VERSION = "9.21"
+CURRENT_VERSION = "9.22"
 
 def _short_sha(sha) -> str:
     """Short git SHA for UI; safe for empty/- values."""
@@ -802,7 +816,10 @@ def get_text(key, lang='fa'):
 # =================================================================================
 def db_execute(query, params=(), fetch=None):
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with sqlite3.connect(DB_FILE, timeout=30) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA synchronous=NORMAL")
             cursor = conn.cursor()
             cursor.execute(query, params)
             if fetch == 'one': return cursor.fetchone()
@@ -1211,25 +1228,60 @@ async def test_config_connectivity(ip, port, timeout=2, link: str = None, link_t
 
         method = (get_setting('connectivity_test_method', 'auto') or 'auto').lower().strip()
 
-        if method != 'tcp' and link and str(link).startswith(('vless://', 'vmess://', 'trojan://', 'ss://')):
+        if method == 'tcp':
+            # Explicit admin choice: raw TCP only (does NOT verify credentials/TLS).
+            return await _tcp_ping(ip, port, timeout=timeout)
+
+        if link and str(link).startswith(('vless://', 'vmess://', 'trojan://', 'ss://')):
+            if not XRAY_TESTER_AVAILABLE:
+                logging.warning("reject reason=core_unavailable (xray_tester module missing); not forwarding untested config")
+                return False, -1
             try:
-                if method in ('xray', 'singbox', 'auto') and XRAY_TESTER_AVAILABLE:
-                    ok, ping = await test_with_core(link, timeout=max(float(timeout), 8.0), method=method)
-                    if ok:
-                        return True, ping
-                    # special transports / core mismatch → TCP fallback so panel stays usable
-                    low = str(link).lower()
-                    if any(t in low for t in ('type=xhttp', 'type=splithttp', 'type=httpupgrade', 'type=h2', 'network=xhttp')):
-                        logging.info("special transport: core fail → TCP fallback")
-                        return await _tcp_ping(ip, port, timeout=timeout)
-                    if method == 'auto':
-                        # last resort TCP for auto mode only
-                        return await _tcp_ping(ip, port, timeout=timeout)
-                    return False, -1
+                from xray_tester import test_with_core_detailed
+                ok, ping, reason = await test_with_core_detailed(link, timeout=max(float(timeout), 8.0), method=method)
             except Exception as e:
-                logging.warning(f"⚠️ Core test error ({method}), falling back to TCP: {e}")
+                logging.warning(f"reject reason=core_error method={method}: {e}")
+                return False, -1
+            if ok:
+                return True, ping
+            # CRITICAL (v9.22): a failed/absent core test must never be upgraded
+            # to "online" by a raw TCP ping. TCP-open proves nothing about
+            # UUID/password, TLS/SNI, ws/grpc/xhttp path or Reality keys, and
+            # was the root cause of broken vmess+TLS configs being forwarded.
+            logging.info(f"reject reason={reason} method={method} type={link_type}")
+            return False, -1
 
         return await _tcp_ping(ip, port, timeout=timeout)
+
+def _b64_decode_tolerant(data: str) -> bytes:
+    """Base64 decode tolerant of urlsafe alphabet, missing padding, whitespace."""
+    t = re.sub(r"\s+", "", str(data or ""))
+    t = t.replace("-", "+").replace("_", "/")
+    t += "=" * (-len(t) % 4)
+    return base64.b64decode(t)
+
+
+def decode_vmess_cfg(link: str):
+    """Decode vmess:// link -> dict or None.
+
+    Tolerant of: #fragment, ?query, urlsafe base64, missing padding, and the
+    common broken-JSON pattern from source channels where a field value is
+    empty (e.g. "fp":, or "alpn":}) which made json.loads raise
+    'Expecting value' and the config was dropped as unimportable.
+    """
+    try:
+        raw = str(link or "")[8:].split("#")[0].split("?")[0].strip()
+        text = _b64_decode_tolerant(raw).decode("utf-8", "ignore").strip()
+        try:
+            cfg = json.loads(text)
+        except Exception:
+            repaired = re.sub(r':\s*([,}])', r':""\1', text)
+            repaired = re.sub(r',\s*([}])', r'\1', repaired)
+            cfg = json.loads(repaired)
+        return cfg if isinstance(cfg, dict) else None
+    except Exception:
+        return None
+
 
 def parse_config(link):
     """Parse config URI → (host, port, type, identifier).
@@ -1238,19 +1290,20 @@ def parse_config(link):
     """
     try:
         if link.startswith("vmess://"):
-            b64_string = link[8:]
-            padded_b64 = b64_string + '=' * (-len(b64_string) % 4)
-            try:
-                config = json.loads(base64.b64decode(padded_b64).decode('utf-8', 'ignore'))
-                host = config.get("add")
-                port = int(config.get("port", 0))
-                uid = (config.get("id") or "").strip()
-                # Dedupe by UUID@host (same UUID on different servers = different)
-                identifier = f"{uid}@{host}" if uid and host else (uid or host)
-                return host, port, "vmess", identifier
-            except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                logging.warning(f"⚠️ [VMESS PARSE] Failed to decode VMess JSON: {e} | Link: {link[:30]}...")
+            config = decode_vmess_cfg(link)
+            if not config:
+                logging.warning(f"⚠️ [VMESS PARSE] Failed to decode VMess JSON | Link: {link[:30]}...")
                 return None, None, "unknown", None
+            host = config.get("add") or config.get("host")
+            try:
+                port = int(config.get("port") or 0)
+            except Exception:
+                port = 0
+            uid = str(config.get("id") or "").strip()
+            if not host or not (0 < port <= 65535) or not uid:
+                return None, None, "unknown", None
+            identifier = f"{uid}@{host}"
+            return host, port, "vmess", identifier
         elif link.startswith(("vless://", "trojan://")):
             parsed_url = urlparse(link)
             host = parsed_url.hostname
@@ -1291,20 +1344,12 @@ def parse_config(link):
             identifier = f"{pub}@{host}" if pub else (f"{priv[:16]}@{host}" if priv else f"{host}:{port}")
             return host, int(port), "wireguard", identifier
         elif link.startswith("ss://"):
-            if '@' in link:
-                main_part = link.split('@')[1]
-                host_part = main_part.split('#')[0].split('/?')[0]
-            else:
-                # Decode base64 part
-                decoded_part = link[5:].split('#')[0].split('?')[0]
-                decoded = base64.b64decode(decoded_part + '=' * (-len(decoded_part) % 4)).decode('utf-8', 'ignore')
-                host_part = decoded.split('@')[1]
-            
-            host = host_part.split(':')[0]
-            port_full = host_part.split(':')[1]
-            # Remove any extra parameters from port
-            port = int(re.match(r'\d+', port_full).group(0))
-            identifier = f"{host}:{port}"
+            from xray_tester import parse_ss_link
+            info = parse_ss_link(link)
+            if not info:
+                return None, None, "unknown", None
+            host, port = info["host"], int(info["port"])
+            identifier = f"{info['method']}@{host}:{port}"
             return host, port, "ss", identifier
 
         elif "t.me/proxy" in link or "t.me/socks" in link or "t.me/s?" in link or "t.me/webproxy" in link:
@@ -1380,11 +1425,8 @@ def sanitize_config_link(link: str) -> str:
         return link
     try:
         if link.startswith("vmess://"):
-            b64_string = link[8:].split("#")[0]
-            padded = b64_string + "=" * (-len(b64_string) % 4)
-            try:
-                cfg = json.loads(base64.b64decode(padded).decode("utf-8", "ignore"))
-            except Exception:
+            cfg = decode_vmess_cfg(link)
+            if cfg is None:
                 return link
             changed = False
             for k in list(cfg.keys()):
@@ -1450,11 +1492,16 @@ def is_client_importable(link: str, link_type: str = "") -> tuple:
     try:
         lt = (link_type or "").lower()
         if link.startswith("vmess://"):
-            b64_string = link[8:].split("#")[0]
-            padded = b64_string + "=" * (-len(b64_string) % 4)
-            cfg = json.loads(base64.b64decode(padded).decode("utf-8", "ignore"))
+            cfg = decode_vmess_cfg(link)
+            if cfg is None:
+                return False, "vmess bad json"
             if not cfg.get("add") or not cfg.get("port") or not cfg.get("id"):
                 return False, "vmess missing add/port/id"
+            try:
+                if not (0 < int(cfg.get("port")) <= 65535):
+                    return False, "vmess bad port"
+            except Exception:
+                return False, "vmess bad port"
             return True, ""
         if link.startswith("vless://") or lt == "vless":
             body = link.split("#", 1)[0]
@@ -1554,9 +1601,9 @@ def rename_config(link, link_type, ip, port, location_data, nimbaha_emoji: str =
 
     if link_type == 'vmess':
         try:
-            b64_string = link[8:]
-            padded_b64 = b64_string + '=' * (-len(b64_string) % 4)
-            config_json = json.loads(base64.b64decode(padded_b64).decode('utf-8', 'ignore'))
+            config_json = decode_vmess_cfg(link)
+            if config_json is None:
+                return link
             config_json['ps'] = new_name
             new_config_str = json.dumps(config_json, separators=(',', ':'))
             new_b64 = base64.b64encode(new_config_str.encode('utf-8')).decode('utf-8').rstrip('=')
@@ -2675,7 +2722,7 @@ async def get_sub_stats_layout():
         if not rows:
             return "(no data)"
         return "\n".join(f"• `{d}` → **{n}**" for d, n in rows)
-    secret = os.environ.get("WEB_SECRET_PATH", "phoenix")
+    secret = WEB_SECRET_PATH
     text = (
         "📈 **آمار سابسکریپشن (پیشرفته)**\n\n"
         f"🔗 Configs: `/{secret}/latest_configs.txt`\n"
@@ -5805,6 +5852,14 @@ async def handle_latest_configs(request):
         logging.debug('sub hit config: %s', _e)
 
     path = _backup_file_path(TXT_CONFIG_BACKUP_FILE)
+    try:
+        if (not os.path.exists(path)) or os.path.getsize(path) < 1024:
+            if not hourly_txt_backup_configs:
+                _rebuild_subscription_pool_from_db()
+            else:
+                _refresh_latest_configs_file()
+    except Exception:
+        pass
     if not os.path.exists(path):
         path = TXT_CONFIG_BACKUP_FILE
     if not os.path.exists(path):
@@ -5977,7 +6032,7 @@ async def run_health_check():
                 xb = find_xray_binary()
                 if xb:
                     import subprocess as _sp
-                    p = _sp.run([xb, "version"], capture_output=True, text=True, timeout=5)
+                    p = await asyncio.to_thread(_sp.run, [xb, "version"], capture_output=True, text=True, timeout=5)
                     line = ((p.stdout or p.stderr or "").splitlines() or [""])[0]
                     ver = line.strip()[:70]
             except Exception:
@@ -5996,7 +6051,7 @@ async def run_health_check():
                 sb = find_singbox_binary()
                 if sb:
                     import subprocess as _sp
-                    p = _sp.run([sb, "version"], capture_output=True, text=True, timeout=5)
+                    p = await asyncio.to_thread(_sp.run, [sb, "version"], capture_output=True, text=True, timeout=5)
                     line = ((p.stdout or p.stderr or "").splitlines() or [""])[0]
                     ver = line.strip()[:70]
             except Exception:

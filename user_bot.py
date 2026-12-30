@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Config Vault — User Bot v1.3.1
+Config Vault — User Bot v1.3.6
 Professional companion bot for Railway.
 """
 from __future__ import annotations
