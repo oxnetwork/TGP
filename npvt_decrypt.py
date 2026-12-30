@@ -284,37 +284,37 @@ def _uri_from_outbound(outbound: dict, remarks: str = "") -> str:
     if protocol == "vless":
         vnext = (settings.get("vnext") or [{}])[0]
         users = (vnext.get("users") or [{}])[0]
-        profile["server"] = vnext.get("address")
-        profile["serverPort"] = vnext.get("port")
-        profile["password"] = users.get("id")
-        profile["encryption"] = users.get("encryption") or "none"
-        profile["flow"] = users.get("flow") or ""
+        profile["server"] = settings.get("address") or vnext.get("address")
+        profile["serverPort"] = settings.get("port") or vnext.get("port")
+        profile["password"] = settings.get("id") or users.get("id")
+        profile["encryption"] = settings.get("encryption") or users.get("encryption") or "none"
+        profile["flow"] = settings.get("flow") or users.get("flow") or ""
         return _build_vless_uri(profile, remarks)
 
     if protocol == "vmess":
         vnext = (settings.get("vnext") or [{}])[0]
         users = (vnext.get("users") or [{}])[0]
-        profile["server"] = vnext.get("address")
-        profile["serverPort"] = vnext.get("port")
-        profile["password"] = users.get("id")
-        profile["alterId"] = users.get("alterId") or 0
-        profile["encryption"] = users.get("security") or "auto"
+        profile["server"] = settings.get("address") or vnext.get("address")
+        profile["serverPort"] = settings.get("port") or vnext.get("port")
+        profile["password"] = settings.get("id") or users.get("id")
+        profile["alterId"] = settings.get("alterId") or users.get("alterId") or 0
+        profile["encryption"] = settings.get("security") or users.get("security") or "auto"
         return _build_vmess_uri(profile, remarks)
 
     if protocol == "trojan":
         servers = (settings.get("servers") or [{}])[0]
-        profile["server"] = servers.get("address")
-        profile["serverPort"] = servers.get("port")
-        profile["password"] = servers.get("password")
+        profile["server"] = settings.get("address") or servers.get("address")
+        profile["serverPort"] = settings.get("port") or servers.get("port")
+        profile["password"] = settings.get("password") or servers.get("password")
         return _build_trojan_uri(profile, remarks)
 
     if protocol == "shadowsocks":
         servers = (settings.get("servers") or [{}])[0]
         return _build_ss_uri(
-            servers.get("address"),
-            servers.get("port"),
-            servers.get("password"),
-            servers.get("method") or "aes-256-gcm",
+            settings.get("address") or servers.get("address"),
+            settings.get("port") or servers.get("port"),
+            settings.get("password") or servers.get("password"),
+            settings.get("method") or servers.get("method") or "aes-256-gcm",
             remarks,
         )
 

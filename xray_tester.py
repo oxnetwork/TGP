@@ -141,8 +141,10 @@ def _stream_settings(network, security, *, path="/", host="", sni="", add="",
     stream = {"network": network, "security": security}
     eff_host = (host or sni or (add if add and not _is_ip(str(add)) else "") or "")
     if network == "ws":
-        stream["wsSettings"] = {"path": path or "/",
-                                "headers": {"Host": eff_host} if eff_host else {}}
+        # Xray 26.12 deprecates headers.Host; use the independent host field.
+        stream["wsSettings"] = {"path": path or "/"}
+        if eff_host:
+            stream["wsSettings"]["host"] = eff_host
     elif network == "grpc":
         gs = {"serviceName": service_name or path or ""}
         if eff_host:
@@ -264,11 +266,12 @@ def _vmess_to_outbound(link: str) -> Optional[dict]:
     return {
         "tag": "proxy",
         "protocol": "vmess",
-        "settings": {"vnext": [{
-            "address": add, "port": port,
-            "users": [{"id": uuid, "alterId": aid,
-                       "security": _clean_vmess_cipher(cfg.get("scy"))}],
-        }]},
+        # Flat settings: Xray 26.12.22 removed settings.vnext (production
+        # core, 2026-12-30 log); flat form is accepted since 26.11.9.
+        "settings": {
+            "address": add, "port": port, "id": uuid, "alterId": aid,
+            "security": _clean_vmess_cipher(cfg.get("scy")),
+        },
         "streamSettings": stream,
     }
 
@@ -304,19 +307,20 @@ def _vless_to_outbound(link: str) -> Optional[dict]:
     if enc and enc.lower() not in ("none", "zero"):
         if any(x in enc.lower() for x in ("mlkem", "kyber", "x25519plus", "native")):
             enc = "none"
-    user = {"id": uuid, "encryption": enc or "none"}
+    settings = {"address": host, "port": int(port), "id": uuid,
+                "encryption": enc or "none"}
     flow = (q.get("flow") or "").strip()
     # XTLS flow is only valid on raw TCP + TLS/Reality; channels often copy
     # flow=xtls-rprx-vision onto ws/grpc/xhttp links, which makes Xray
     # refuse the whole test config (core_config_error) even though the
     # server itself may be fine.
     if flow and network == "tcp" and security in ("tls", "reality"):
-        user["flow"] = flow
+        settings["flow"] = flow
 
     return {
         "tag": "proxy",
         "protocol": "vless",
-        "settings": {"vnext": [{"address": host, "port": int(port), "users": [user]}]},
+        "settings": settings,
         "streamSettings": stream,
     }
 
@@ -347,7 +351,7 @@ def _trojan_to_outbound(link: str) -> Optional[dict]:
     return {
         "tag": "proxy",
         "protocol": "trojan",
-        "settings": {"servers": [{"address": host, "port": int(port), "password": password}]},
+        "settings": {"address": host, "port": int(port), "password": password},
         "streamSettings": stream,
     }
 
@@ -423,10 +427,10 @@ def _ss_to_outbound(link: str) -> Optional[dict]:
     return {
         "tag": "proxy",
         "protocol": "shadowsocks",
-        "settings": {"servers": [{
+        "settings": {
             "address": info["host"], "port": info["port"],
             "method": info["method"], "password": info["password"],
-        }]},
+        },
     }
 
 def build_xray_config(outbound: dict, socks_port: int) -> dict:
@@ -678,32 +682,31 @@ def _xray_outbound_to_singbox(outbound: dict) -> Optional[dict]:
     port = None
     out: dict = {"tag": "proxy"}
 
+    # Flat settings (Xray >= 26.11.9) with nested vnext/servers fallback.
+    nested = ((settings.get("vnext") or settings.get("servers") or [{}])[0])
+    users = (nested.get("users") or [{}])[0]
+    server = settings.get("address") or nested.get("address")
+    port = settings.get("port") or nested.get("port")
     if proto == "vless":
-        vnext = (settings.get("vnext") or [{}])[0]
-        users = (vnext.get("users") or [{}])[0]
-        server, port = vnext.get("address"), vnext.get("port")
-        out.update({"type": "vless", "uuid": users.get("id"), "flow": users.get("flow") or ""})
+        out.update({"type": "vless",
+                    "uuid": settings.get("id") or users.get("id"),
+                    "flow": settings.get("flow") or users.get("flow") or ""})
     elif proto == "vmess":
-        vnext = (settings.get("vnext") or [{}])[0]
-        users = (vnext.get("users") or [{}])[0]
-        server, port = vnext.get("address"), vnext.get("port")
         out.update({
             "type": "vmess",
-            "uuid": users.get("id"),
-            "security": _clean_vmess_cipher(users.get("security")),
-            "alter_id": int(users.get("alterId") or 0),
+            "uuid": settings.get("id") or users.get("id"),
+            "security": _clean_vmess_cipher(
+                settings.get("security") or users.get("security")),
+            "alter_id": int(settings.get("alterId") or users.get("alterId") or 0),
         })
     elif proto == "trojan":
-        servers = (settings.get("servers") or [{}])[0]
-        server, port = servers.get("address"), servers.get("port")
-        out.update({"type": "trojan", "password": servers.get("password")})
+        out.update({"type": "trojan",
+                    "password": settings.get("password") or nested.get("password")})
     elif proto == "shadowsocks":
-        servers = (settings.get("servers") or [{}])[0]
-        server, port = servers.get("address"), servers.get("port")
         out.update({
             "type": "shadowsocks",
-            "method": servers.get("method"),
-            "password": servers.get("password"),
+            "method": settings.get("method") or nested.get("method"),
+            "password": settings.get("password") or nested.get("password"),
         })
     else:
         return None
@@ -741,7 +744,9 @@ def _xray_outbound_to_singbox(outbound: dict) -> Optional[dict]:
     # Transport
     if network == "ws":
         ws = stream.get("wsSettings") or {}
-        headers = ws.get("headers") or {}
+        headers = dict(ws.get("headers") or {})
+        if ws.get("host") and not any(k.lower() == "host" for k in headers):
+            headers["Host"] = ws["host"]
         out["transport"] = {
             "type": "ws",
             "path": ws.get("path") or "/",
