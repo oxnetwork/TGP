@@ -102,12 +102,19 @@ except Exception:
     NPVT_AVAILABLE = False
 
 try:
-    from xray_tester import test_with_xray, test_with_tcp, xray_available, find_xray_binary, auto_update_xray
+    from xray_tester import test_with_xray, test_with_tcp, xray_available, find_xray_binary, auto_update_xray, test_with_singbox, singbox_available, find_singbox_binary, test_with_core
     XRAY_TESTER_AVAILABLE = True
 except Exception:
     test_with_xray = None
     test_with_tcp = None
     xray_available = lambda: False
+    singbox_available = lambda: False
+    def test_with_singbox(*a, **k):
+        return False, -1
+    def test_with_core(*a, **k):
+        return False, -1
+    def find_singbox_binary():
+        return None
     find_xray_binary = lambda: None
     XRAY_TESTER_AVAILABLE = False
 
@@ -511,7 +518,7 @@ def _refresh_latest_proxies_file():
 
 
 CUSTOM_FONT_FILE = 'arial.ttf'
-CURRENT_VERSION = "9.19"
+CURRENT_VERSION = "9.20"
 
 def _short_sha(sha) -> str:
     """Short git SHA for UI; safe for empty/- values."""
@@ -830,7 +837,7 @@ def db_init():
         'connectivity_test_exception_enabled': '0', 'connectivity_test_exception_countries': 'IR,US,DE',
         'npvt_decrypt_enabled': '0',  # off by default until tested
         'npvt_report_to_admin': '1',
-        'connectivity_test_method': 'xray',  # 'tcp' or 'xray'
+        'connectivity_test_method': 'auto',  # tcp | xray | singbox | auto
         'isp_filter_enabled': '0',
         'isp_filter_list': '',  # comma-separated ISP substrings (block)
         'source_text_enabled': '1',
@@ -1178,23 +1185,25 @@ async def test_config_connectivity(ip, port, timeout=2, link: str = None, link_t
         if link_type == 'telegram proxy' or (link and ('t.me/proxy' in str(link) or 't.me/socks' in str(link) or 't.me/s?' in str(link) or 't.me/webproxy' in str(link))):
             return await test_telegram_proxy(ip, port, link=link, timeout=max(timeout, 4))
 
-        method = get_setting('connectivity_test_method', 'tcp')
+        method = (get_setting('connectivity_test_method', 'auto') or 'auto').lower().strip()
 
-        if method == 'xray' and link and XRAY_TESTER_AVAILABLE and xray_available():
-            if str(link).startswith(('vless://', 'vmess://', 'trojan://', 'ss://')):
-                try:
-                    ok, ping = await test_with_xray(link, timeout=max(float(timeout), 8.0))
+        if method != 'tcp' and link and str(link).startswith(('vless://', 'vmess://', 'trojan://', 'ss://')):
+            try:
+                if method in ('xray', 'singbox', 'auto') and XRAY_TESTER_AVAILABLE:
+                    ok, ping = await test_with_core(link, timeout=max(float(timeout), 8.0), method=method)
                     if ok:
                         return True, ping
-                    # Modern transports (xhttp/splithttp/httpupgrade) often fail Xray test
-                    # on limited cores — fall back to TCP so valid shares are not dropped.
+                    # special transports / core mismatch → TCP fallback so panel stays usable
                     low = str(link).lower()
                     if any(t in low for t in ('type=xhttp', 'type=splithttp', 'type=httpupgrade', 'type=h2', 'network=xhttp')):
-                        logging.info("xhttp/special transport: Xray fail → TCP fallback")
+                        logging.info("special transport: core fail → TCP fallback")
+                        return await _tcp_ping(ip, port, timeout=timeout)
+                    if method == 'auto':
+                        # last resort TCP for auto mode only
                         return await _tcp_ping(ip, port, timeout=timeout)
                     return False, -1
-                except Exception as e:
-                    logging.warning(f"⚠️ Xray test error, falling back to TCP: {e}")
+            except Exception as e:
+                logging.warning(f"⚠️ Core test error ({method}), falling back to TCP: {e}")
 
         return await _tcp_ping(ip, port, timeout=timeout)
 
@@ -1866,13 +1875,36 @@ def register_bot_handlers():
             await edit_panel(get_geoip_provider_menu_layout)
             return
         if data.startswith('set_test_method_'):
-            method = data.split('_')[-1]  # tcp | xray
+            method = data.split('_')[-1]  # tcp | xray | singbox | auto
+            if method not in ('tcp', 'xray', 'singbox', 'auto'):
+                await event.answer('روش نامعتبر', alert=True)
+                return
             if method == 'xray' and not (XRAY_TESTER_AVAILABLE and xray_available()):
-                await event.answer("❌ هسته Xray پیدا نشد. فایل باینری xray را در کنار ربات قرار دهید.", alert=True)
+                await event.answer("❌ هسته Xray پیدا نشد.", alert=True)
+                return
+            if method == 'singbox' and not (XRAY_TESTER_AVAILABLE and singbox_available()):
+                await event.answer("❌ هسته Sing-box پیدا نشد. از دکمه دانلود استفاده کنید.", alert=True)
                 return
             set_setting('connectivity_test_method', method)
             await edit_panel(get_connectivity_test_layout)
             return
+
+        if data == 'download_singbox':
+            await event.answer('در حال دانلود Sing-box…')
+            try:
+                def _dl():
+                    import subprocess, sys
+                    return subprocess.run([sys.executable, 'download_singbox.py'], capture_output=True, text=True, timeout=180)
+                res = await asyncio.to_thread(_dl)
+                ok = singbox_available() if XRAY_TESTER_AVAILABLE else False
+                msg = (res.stdout or '')[-500:] + '\n' + (res.stderr or '')[-300:]
+                if ok:
+                    await event.respond(f"✅ Sing-box آماده شد\n`{find_singbox_binary()}`\n\n```{msg[:400]}```")
+                else:
+                    await event.respond(f"❌ دانلود/نصب ناموفق\n```{msg[:500]}```")
+            except Exception as e:
+                await event.respond(f"❌ خطا: `{e}`")
+            return await edit_panel(get_connectivity_test_layout)
         if data.startswith('set_tgproxy_test_'):
             method = data.split('_')[-1]  # off | tcp | mtproto
             if method in ('off', 'tcp', 'mtproto'):
@@ -3294,35 +3326,39 @@ async def get_ping_filter_layout():
 
 async def get_connectivity_test_layout():
     enabled = get_setting('connectivity_test_enabled', '1') == '1'
-    method = get_setting('connectivity_test_method', 'tcp')
-    tg_method = get_setting('telegram_proxy_test_method', 'tcp')
+    method = (get_setting('connectivity_test_method', 'auto') or 'auto').lower()
     status_text = get_text('hourly_status_enabled', 'fa') if enabled else get_text('hourly_status_disabled', 'fa')
-    method_text = "🧪 Xray (واقعی)" if method == 'xray' else "⚡ TCP (سریع)"
-    tg_map = {'off': '🔴 خاموش', 'tcp': '⚡ TCP', 'mtproto': '📡 MTProto'}
-    tg_text = tg_map.get(tg_method, tg_method)
-    xray_status = "✅ موجود" if (XRAY_TESTER_AVAILABLE and xray_available()) else "❌ باینری پیدا نشد"
+    xray_status = "✅ موجود" if (XRAY_TESTER_AVAILABLE and xray_available()) else "❌ نیست"
+    try:
+        sb_status = "✅ موجود" if (XRAY_TESTER_AVAILABLE and singbox_available()) else "❌ نیست"
+    except Exception:
+        sb_status = "❌ نیست"
+    method_label = {
+        'tcp': 'TCP فقط',
+        'xray': 'Xray',
+        'singbox': 'Sing-box',
+        'auto': 'Auto (Xray→Sing-box→TCP)',
+    }.get(method, method)
     text = (
         f"{get_text('connectivity_test_title', 'fa')}\n\n"
         f"{get_text('connectivity_test_desc', 'fa').format(status=status_text)}\n\n"
-        f"**روش تست V2Ray:** {method_text}\n"
-        f"**هسته Xray:** {xray_status}\n"
-        f"**تست پروکسی تلگرام:** {tg_text}\n\n"
-        f"• TCP: فقط باز بودن پورت\n"
-        f"• Xray: فقط برای VLESS/VMess/Trojan/SS (نه پروکسی تلگرام)\n"
-        f"• پروکسی تلگرام جداگانه با TCP/MTProto تست می‌شود"
+        f"🛠 **روش تست:** `{method_label}`\n"
+        f"📦 Xray: {xray_status}\n"
+        f"📦 Sing-box: {sb_status}\n\n"
+        "اگر بعد از آپدیت Xray همه کانفیگ‌ها آفلاین شدند، روش را روی **Sing-box** یا **Auto** بگذارید."
     )
+    def mk(label, key):
+        mark = '🔵' if method == key else '⚪️'
+        return Button.inline(f"{mark} {label}", f"set_test_method_{key}")
     buttons = [
         [Button.inline(get_text('button_disable', 'fa') if enabled else get_text('button_enable', 'fa'), "toggle_connectivity_test")],
-        [Button.inline(f"{'🔵' if method == 'tcp' else '⚪️'} V2Ray: TCP", "set_test_method_tcp"),
-         Button.inline(f"{'🔵' if method == 'xray' else '⚪️'} V2Ray: Xray", "set_test_method_xray")],
-        [Button.inline(f"{'🔵' if tg_method == 'off' else '⚪️'} TG: خاموش", "set_tgproxy_test_off"),
-         Button.inline(f"{'🔵' if tg_method == 'tcp' else '⚪️'} TG: TCP", "set_tgproxy_test_tcp"),
-         Button.inline(f"{'🔵' if tg_method == 'mtproto' else '⚪️'} TG: MTProto", "set_tgproxy_test_mtproto")],
-        [Button.inline(f"دامنه→IP: {'✅' if get_setting('proxy_domain_to_ip', '1') == '1' else '☑️'}", "toggle_proxy_domain_to_ip")],
-        [Button.inline(get_text('button_connectivity_exception', 'fa'), "connectivity_exception_menu")],
+        [mk("TCP", "tcp"), mk("Xray", "xray")],
+        [mk("Sing-box", "singbox"), mk("Auto", "auto")],
+        [Button.inline("⬇️ دانلود Sing-box", "download_singbox")],
         [Button.inline("🔙 بازگشت", "settings_menu")],
     ]
     return text, buttons
+
 
 async def get_language_menu_layout():
     current_lang = get_setting('language', 'fa')

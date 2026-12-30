@@ -20,12 +20,18 @@ TIMEZONE = pytz.timezone(os.environ.get("TZ", "Asia/Tehran"))
 DB_FILE = os.environ.get("DB_FILE", "bot_data.db")
 
 try:
-    from xray_tester import test_with_xray, test_with_tcp, xray_available
+    from xray_tester import (
+        test_with_xray, test_with_tcp, xray_available,
+        test_with_singbox, singbox_available, test_with_core,
+    )
     XRAY_OK = True
 except Exception:
     test_with_xray = None
     test_with_tcp = None
+    test_with_singbox = None
+    test_with_core = None
     xray_available = lambda: False
+    singbox_available = lambda: False
     XRAY_OK = False
 
 # ── Count cache (refresh every 5 minutes) ────────────────────────────────
@@ -265,17 +271,29 @@ def progress_text(done: int, total: int, online: int, offline: int, title: str =
 
 
 async def test_one(link: str, use_xray: bool = True) -> Tuple[bool, int]:
-    if use_xray and XRAY_OK and xray_available() and link.startswith(
-        ("vless://", "vmess://", "trojan://", "ss://")
-    ):
+    """use_xray=True means use real core test (Xray/Sing-box/auto), not TCP-only."""
+    if use_xray and XRAY_OK and link.startswith(("vless://", "vmess://", "trojan://", "ss://")):
         try:
-            return await test_with_xray(link, timeout=8)
+            if test_with_core:
+                # auto tries xray then singbox
+                ok, ping = await test_with_core(link, timeout=8, method="auto")
+                if ok:
+                    return ok, ping
+            if xray_available() and test_with_xray:
+                ok, ping = await test_with_xray(link, timeout=8)
+                if ok:
+                    return ok, ping
+            if singbox_available() and test_with_singbox:
+                ok, ping = await test_with_singbox(link, timeout=8)
+                if ok:
+                    return ok, ping
         except Exception as e:
-            log.warning(f"xray fail: {e}")
+            log.warning(f"core test fail: {e}")
     try:
         from urllib.parse import urlparse
         if link.startswith("vmess://"):
-            return False, -1
+            # vmess host not always in URL form; skip weak TCP if parse fails
+            pass
         u = urlparse(link.split("#")[0])
         if u.hostname and XRAY_OK and test_with_tcp:
             return await test_with_tcp(u.hostname, u.port or 443, timeout=3)

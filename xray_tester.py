@@ -475,6 +475,266 @@ async def test_with_xray(link: str, timeout: float = 8.0) -> Tuple[bool, int]:
             pass
 
 
+
+
+# ---------------------------------------------------------------------------
+# Sing-box connectivity tester (alternative core)
+# ---------------------------------------------------------------------------
+SINGBOX_BIN_CANDIDATES = [
+    os.environ.get("SINGBOX_BIN", ""),
+    "/data/sing-box",
+    "/data/singbox",
+    "./sing-box",
+    "./bin/sing-box",
+    "/usr/local/bin/sing-box",
+    shutil.which("sing-box") or "",
+]
+
+
+def find_singbox_binary() -> Optional[str]:
+    for path in SINGBOX_BIN_CANDIDATES:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def singbox_available() -> bool:
+    return find_singbox_binary() is not None
+
+
+def _xray_outbound_to_singbox(outbound: dict) -> Optional[dict]:
+    """Best-effort convert Xray-style outbound to sing-box outbound."""
+    if not outbound:
+        return None
+    proto = (outbound.get("protocol") or "").lower()
+    settings = outbound.get("settings") or {}
+    stream = outbound.get("streamSettings") or {}
+    network = (stream.get("network") or "tcp").lower()
+    security = (stream.get("security") or "none").lower()
+
+    server = None
+    port = None
+    out: dict = {"tag": "proxy"}
+
+    if proto == "vless":
+        vnext = (settings.get("vnext") or [{}])[0]
+        users = (vnext.get("users") or [{}])[0]
+        server, port = vnext.get("address"), vnext.get("port")
+        out.update({"type": "vless", "uuid": users.get("id"), "flow": users.get("flow") or ""})
+    elif proto == "vmess":
+        vnext = (settings.get("vnext") or [{}])[0]
+        users = (vnext.get("users") or [{}])[0]
+        server, port = vnext.get("address"), vnext.get("port")
+        out.update({
+            "type": "vmess",
+            "uuid": users.get("id"),
+            "security": users.get("security") or "auto",
+            "alter_id": int(users.get("alterId") or 0),
+        })
+    elif proto == "trojan":
+        servers = (settings.get("servers") or [{}])[0]
+        server, port = servers.get("address"), servers.get("port")
+        out.update({"type": "trojan", "password": servers.get("password")})
+    elif proto == "shadowsocks":
+        servers = (settings.get("servers") or [{}])[0]
+        server, port = servers.get("address"), servers.get("port")
+        out.update({
+            "type": "shadowsocks",
+            "method": servers.get("method"),
+            "password": servers.get("password"),
+        })
+    else:
+        return None
+
+    if not server or not port:
+        return None
+    out["server"] = server
+    out["server_port"] = int(port)
+
+    # TLS / Reality
+    if security == "tls":
+        tls = stream.get("tlsSettings") or {}
+        out["tls"] = {
+            "enabled": True,
+            "server_name": tls.get("serverName") or server,
+            "insecure": bool(tls.get("allowInsecure")),
+        }
+        fp = tls.get("fingerprint") or "chrome"
+        out["tls"]["utls"] = {"enabled": True, "fingerprint": fp}
+        if tls.get("alpn"):
+            out["tls"]["alpn"] = tls["alpn"]
+    elif security == "reality":
+        rs = stream.get("realitySettings") or {}
+        out["tls"] = {
+            "enabled": True,
+            "server_name": rs.get("serverName") or server,
+            "utls": {"enabled": True, "fingerprint": rs.get("fingerprint") or "chrome"},
+            "reality": {
+                "enabled": True,
+                "public_key": rs.get("publicKey") or "",
+                "short_id": rs.get("shortId") or "",
+            },
+        }
+
+    # Transport
+    if network == "ws":
+        ws = stream.get("wsSettings") or {}
+        headers = ws.get("headers") or {}
+        out["transport"] = {
+            "type": "ws",
+            "path": ws.get("path") or "/",
+            "headers": headers,
+        }
+    elif network == "grpc":
+        gs = stream.get("grpcSettings") or {}
+        out["transport"] = {"type": "grpc", "service_name": gs.get("serviceName") or ""}
+    elif network in ("h2", "http"):
+        out["transport"] = {"type": "http"}
+    elif network in ("xhttp", "splithttp"):
+        # sing-box may use httpupgrade / different naming depending on version
+        xs = stream.get("xhttpSettings") or stream.get("splithttpSettings") or {}
+        out["transport"] = {
+            "type": "httpupgrade",
+            "path": xs.get("path") or "/",
+            "host": (xs.get("host") or ""),
+        }
+    elif network == "httpupgrade":
+        hs = stream.get("httpupgradeSettings") or {}
+        out["transport"] = {
+            "type": "httpupgrade",
+            "path": hs.get("path") or "/",
+            "host": (hs.get("host") or ""),
+        }
+
+    return out
+
+
+def build_singbox_config(outbound: dict, socks_port: int) -> dict:
+    return {
+        "log": {"level": "error"},
+        "inbounds": [{
+            "type": "socks",
+            "tag": "socks-in",
+            "listen": TEST_SOCKS_HOST,
+            "listen_port": socks_port,
+            "users": [],
+        }],
+        "outbounds": [
+            outbound,
+            {"type": "direct", "tag": "direct"},
+            {"type": "block", "tag": "block"},
+        ],
+        "route": {
+            "final": outbound.get("tag") or "proxy",
+        },
+    }
+
+
+async def test_with_singbox(link: str, timeout: float = 8.0) -> Tuple[bool, int]:
+    """Test share link via sing-box core. Returns (ok, ping_ms)."""
+    sb = find_singbox_binary()
+    if not sb:
+        return False, -1
+    xout = share_link_to_outbound(link)
+    if not xout:
+        return False, -1
+    outbound = _xray_outbound_to_singbox(xout)
+    if not outbound:
+        return False, -1
+
+    socks_port = random.randint(19000, 45000)
+    cfg = build_singbox_config(outbound, socks_port)
+    tmp_dir = tempfile.mkdtemp(prefix="singbox_test_")
+    cfg_path = os.path.join(tmp_dir, "config.json")
+    proc = None
+    try:
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+
+        proc = await asyncio.create_subprocess_exec(
+            sb, "run", "-c", cfg_path,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.sleep(0.4)
+        if proc.returncode is not None:
+            return False, -1
+
+        t_limit = max(3.0, min(float(timeout), 12.0))
+        try:
+            import aiohttp
+            from aiohttp_socks import ProxyConnector
+            connector = ProxyConnector.from_url(f"socks5://{TEST_SOCKS_HOST}:{socks_port}")
+            start = asyncio.get_event_loop().time()
+            async with aiohttp.ClientSession(connector=connector) as session:
+                async with session.get(
+                    TEST_HTTP_URL,
+                    timeout=aiohttp.ClientTimeout(total=t_limit),
+                    allow_redirects=True,
+                ) as resp:
+                    if resp.status in (200, 204, 301, 302, 404):
+                        ping = int((asyncio.get_event_loop().time() - start) * 1000)
+                        return True, max(ping, 1)
+                    return False, -1
+        except ImportError:
+            curl = shutil.which("curl")
+            if not curl:
+                return False, -1
+            start = asyncio.get_event_loop().time()
+            curl_proc = await asyncio.create_subprocess_exec(
+                curl, "-s", "-o", "/dev/null", "-w", "%{http_code}",
+                "--socks5-hostname", f"{TEST_SOCKS_HOST}:{socks_port}",
+                "--max-time", str(int(t_limit)),
+                TEST_HTTP_URL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                stdout, _ = await asyncio.wait_for(curl_proc.communicate(), timeout=t_limit + 1)
+            except asyncio.TimeoutError:
+                try:
+                    curl_proc.kill()
+                except Exception:
+                    pass
+                return False, -1
+            code = (stdout or b"").decode().strip()
+            if code in ("200", "204", "301", "302", "404"):
+                ping = int((asyncio.get_event_loop().time() - start) * 1000)
+                return True, max(ping, 1)
+            return False, -1
+        except Exception:
+            return False, -1
+    finally:
+        await _kill_proc(proc)
+        try:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+async def test_with_core(link: str, timeout: float = 8.0, method: str = "auto") -> Tuple[bool, int]:
+    """method: xray | singbox | auto | tcp (tcp handled by caller)."""
+    method = (method or "auto").lower().strip()
+    if method == "xray":
+        return await test_with_xray(link, timeout=timeout)
+    if method == "singbox":
+        return await test_with_singbox(link, timeout=timeout)
+    # auto: try preferred available cores
+    if xray_available():
+        ok, ping = await test_with_xray(link, timeout=timeout)
+        if ok:
+            return ok, ping
+    if singbox_available():
+        ok, ping = await test_with_singbox(link, timeout=timeout)
+        if ok:
+            return ok, ping
+    if xray_available():
+        return await test_with_xray(link, timeout=timeout)
+    if singbox_available():
+        return await test_with_singbox(link, timeout=timeout)
+    return False, -1
+
+
 async def test_with_tcp(ip: str, port: int, timeout: float = 2.0) -> Tuple[bool, int]:
     if not ip or not port:
         return False, -1
