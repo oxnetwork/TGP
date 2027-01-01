@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 # ---------------------------------------------------------------------------
-# V2Ray & Proxy Extractor Bot (Phoenix Edition - v9.25 - FileHash/SmartCap/SourcesBackup)
+# V2Ray & Proxy Extractor Bot (Phoenix Edition - v9.27 - FileHash/SmartCap/SourcesBackup)
 # Author: Gemini (Modified by user request)
 # Description: Version 9.12 adds a robust system for processing .txt files
 #              from dedicated source channels, complete with a processing queue
@@ -545,7 +545,7 @@ def _refresh_latest_proxies_file():
 
 
 CUSTOM_FONT_FILE = 'arial.ttf'
-CURRENT_VERSION = "9.25"
+CURRENT_VERSION = "9.27"
 
 def _short_sha(sha) -> str:
     """Short git SHA for UI; safe for empty/- values."""
@@ -5138,7 +5138,7 @@ async def process_single_link(link, source_id):
             bump_pipeline('offline')
             return False
 
-        # --- Check-Host Iran filter (skip IR country + telegram proxy) ---
+        # --- Check-Host Iran filter (protocol-aware) ---
         if (
             get_setting('checkhost_enabled', '1') == '1'
             and ltype != 'telegram proxy'
@@ -5147,40 +5147,77 @@ async def process_single_link(link, source_id):
             try:
                 max_fail = int(get_setting('checkhost_max_fail', '1') or 1)
                 ttl = int(get_setting('checkhost_cache_ttl', '3600') or 3600)
-                host_for_ch = ip
-                prefer = 'tcp'
-                # prefer DNS when server is a domain
-                if ip and not all(c.isdigit() or c == '.' for c in str(ip).replace(':', '')):
-                    prefer = 'dns'
-                    host_for_ch = ip
-                # also check custom SNI if present (domain only)
-                sni_host = None
+
+                # پارامترهای لینک: نوع ترنسپورت، امنیت، SNI و Host
+                qs = {}
                 try:
                     body = link.split('#', 1)[0]
                     if '?' in body:
-                        from urllib.parse import parse_qs, urlparse
-                        q = body.split('?', 1)[1]
-                        qs = {}
-                        for part in q.split('&'):
+                        for part in body.split('?', 1)[1].split('&'):
                             if '=' in part:
                                 k, v = part.split('=', 1)
                                 qs[k.lower()] = unquote(v)
-                        sni_host = (qs.get('sni') or qs.get('host') or '').strip()
                 except Exception:
-                    sni_host = None
-                targets = [(host_for_ch, port, prefer)]
-                if sni_host and sni_host != host_for_ch and not all(c.isdigit() or c == '.' for c in sni_host):
-                    targets.append((sni_host, None, 'dns'))
-                for h, pport, pref in targets:
+                    qs = {}
+                net = (qs.get('type') or qs.get('net') or 'tcp').lower()
+                security = (qs.get('security') or '').lower()
+                sni_host = (qs.get('sni') or '').strip()
+                ws_host = (qs.get('host') or '').strip()
+                is_domain = bool(ip) and not all(c.isdigit() or c == '.' for c in str(ip).replace(':', ''))
+                is_udp = ltype in ('hysteria2', 'hy2', 'tuic') or net in ('hysteria', 'tuic')
+                is_cdn_fronted = (
+                    net in ('ws', 'xhttp', 'grpc', 'httpupgrade', 'h2', 'http')
+                    and (ws_host or sni_host)
+                    and (ws_host or sni_host) != ip
+                )
+
+                # هر هدف: (host, port, prefer, decisive)
+                # decisive=True یعنی فیلتر بودنش به‌تنهایی برای رد کافی است
+                targets = []
+                if is_udp:
+                    # پروتکل UDP: تست TCP بی‌معناست، فقط پینگ از نود ایران
+                    if not is_domain:
+                        targets.append((ip, None, 'ping', True))
+                    else:
+                        targets.append((ip, None, 'dns', True))
+                elif security == 'reality':
+                    # Reality: SNI دامنه قرضی است و چک DNS آن بی‌معناست؛
+                    # فقط رسیدن TCP به آی‌پی:پورت واقعی سرور از ایران مهم است
+                    if is_domain:
+                        targets.append((ip, None, 'dns', True))
+                    else:
+                        targets.append((ip, port, 'tcp', True))
+                elif is_cdn_fronted:
+                    # پشت CDN (ws/xhttp/grpc): آی‌پی CDN همیشه وصل می‌شود،
+                    # سیگنال واقعی فیلتر، DNS دامنه Host/SNI است (sinkhole)
+                    front_domain = ws_host or sni_host
+                    targets.append((front_domain, None, 'dns', True))
+                    if not is_domain:
+                        targets.append((ip, port, 'tcp', False))
+                else:
+                    # TCP/TLS مستقیم و بقیه: پورت واقعی سرور + SNI به‌عنوان سیگنال کمکی
+                    if is_domain:
+                        targets.append((ip, None, 'dns', True))
+                    else:
+                        targets.append((ip, port, 'tcp', True))
+                    if sni_host and sni_host != ip and not all(c.isdigit() or c == '.' for c in sni_host):
+                        targets.append((sni_host, None, 'dns', False))
+
+                verdicts = []
+                for h, pport, pref, decisive in targets:
                     if not h:
                         continue
                     rejected, detail = await check_host_async(
                         h, pport, max_fail=max_fail, prefer=pref, cache_ttl=ttl
                     )
-                    if rejected:
-                        bump_pipeline('iran_filter')
-                        logging.info(f"🇮🇷 Check-Host reject {h}: {detail}")
-                        return False
+                    verdicts.append((h, rejected, detail, decisive))
+
+                decisive_reject = any(v[1] and v[3] for v in verdicts)
+                all_reject = bool(verdicts) and all(v[1] for v in verdicts)
+                if decisive_reject or all_reject:
+                    bump_pipeline('iran_filter')
+                    logging.info(f"🇮🇷 Check-Host reject net={net} sec={security} {verdicts}")
+                    return False
             except Exception as e:
                 logging.warning(f"check-host skip due to error: {e}")
 

@@ -33,9 +33,32 @@ DEFAULT_IR_NODES = [
     "ir3.node.check-host.net",
     "ir4.node.check-host.net",
     "ir5.node.check-host.net",
+    "ir6.node.check-host.net",
     "ir7.node.check-host.net",
     "ir8.node.check-host.net",
 ]
+
+_nodes_cache = {"at": 0.0, "nodes": None}
+
+def get_ir_nodes() -> List[str]:
+    """نودهای ایران را زنده از API می‌گیرد (کش ۶ ساعته)؛ اگر نشد لیست پیش‌فرض."""
+    now = time.time()
+    if _nodes_cache["nodes"] and now - _nodes_cache["at"] < 6 * 3600:
+        return _nodes_cache["nodes"]
+    try:
+        data = _http_get(f"{API}/nodes/hosts", timeout=10.0)
+        nodes = data.get("nodes", {}) if isinstance(data, dict) else {}
+        ir = sorted(
+            name for name, info in nodes.items()
+            if isinstance(info, dict)
+            and (info.get("location") or [None])[0] == "ir"
+        )
+        if ir:
+            _nodes_cache.update(at=now, nodes=ir)
+            return ir
+    except Exception as e:
+        logging.warning("check-host nodes fetch failed: %s", e)
+    return DEFAULT_IR_NODES
 
 TCP_PROBE_PORT = 22
 
@@ -181,6 +204,11 @@ def _count_filtered(result: dict, kind: str) -> Tuple[int, int]:
     return filtered, total
 
 
+def _majority_filtered(filtered: int, total: int) -> bool:
+    """رد فقط با رأی اکثریت نودها؛ خطای یکی دو نود کانفیگ سالم را نمی‌کشد."""
+    return total > 0 and filtered * 2 > total
+
+
 def _run_one(kind: str, target: str, nodes: List[str]) -> Tuple[Optional[int], Optional[int], str]:
     rid = _start_check(kind, target, nodes)
     if not rid:
@@ -215,7 +243,7 @@ def check_host_sync(
     if time.time() < _disabled_until:
         return False, "api_temp_disabled"
 
-    nodes = nodes or DEFAULT_IR_NODES
+    nodes = nodes or get_ir_nodes()
     host = (host or "").strip().strip("[]")
     if not host:
         return False, "empty_host"
@@ -231,6 +259,12 @@ def check_host_sync(
     is_ip = _is_ip(host)
 
     try:
+        if prefer == "ping":
+            filtered, total, detail = _run_one("ping", host, nodes)
+            if filtered is None:
+                return False, detail
+            _err_streak = 0
+            return _majority_filtered(filtered, total), detail + " (udp_ping)"
         if prefer == "dns" or (prefer == "auto" and not is_ip):
             if host.lower() in skip_dns_sni:
                 return False, "sni_whitelist"
@@ -242,15 +276,15 @@ def check_host_sync(
                     logging.warning("check-host temporarily disabled after errors")
                 return False, detail
             _err_streak = 0
-            if filtered > max_fail:
-                return True, detail
-            return False, detail
+            return _majority_filtered(filtered, total), detail
 
-        tcp_target = f"{host}:{TCP_PROBE_PORT}"
+        # اول پورت واقعی کانفیگ؛ اگر اکثریت وصل شدند آی‌پی فیلتر نیست.
+        probe_port = port if port and 1 <= int(port) <= 65535 else TCP_PROBE_PORT
+        tcp_target = f"{host}:{probe_port}"
         filtered, total, detail = _run_one("tcp", tcp_target, nodes)
 
         if filtered is None:
-            logging.info("check-host TCP:22 start failed for %s → fallback ping", host)
+            logging.info("check-host TCP start failed for %s → fallback ping", host)
             filtered, total, detail = _run_one("ping", host, nodes)
             if filtered is None:
                 _err_streak += 1
@@ -260,7 +294,7 @@ def check_host_sync(
                 return False, detail or "start_failed"
             _err_streak = 0
             detail = detail + " (fallback_ping)"
-            if filtered > max_fail:
+            if _majority_filtered(filtered, total):
                 return True, detail
             return False, detail
 
@@ -268,21 +302,21 @@ def check_host_sync(
 
         if total > 0 and filtered >= total:
             logging.info(
-                "check-host TCP:22 all closed for %s (%s) → fallback ping",
+                "check-host TCP all closed for %s (%s) → fallback ping",
                 host, detail,
             )
             pf, pt, pdetail = _run_one("ping", host, nodes)
             if pf is not None and pt is not None and pt > 0:
-                detail = f"{pdetail} (fallback_after_tcp22_all_closed)"
-                if pf > max_fail:
+                detail = f"{pdetail} (fallback_after_tcp_all_closed)"
+                if _majority_filtered(pf, pt):
                     return True, detail
                 return False, detail
             detail = detail + " (ping_fallback_failed)"
-            if filtered > max_fail:
+            if _majority_filtered(filtered, total):
                 return True, detail
             return False, detail
 
-        if filtered > max_fail:
+        if _majority_filtered(filtered, total):
             return True, detail
         return False, detail
 
@@ -302,7 +336,7 @@ async def check_host_async(
     prefer: str = "auto",
     cache_ttl: int = 3600,
 ) -> Tuple[bool, str]:
-    key = f"v2:{prefer}:{host}"
+    key = f"v3:{prefer}:{host}:{port}"
     now = time.time()
     hit = _cache.get(key)
     if hit and now - hit[0] < cache_ttl:
@@ -312,7 +346,8 @@ async def check_host_async(
     rejected, detail = await loop.run_in_executor(
         None, lambda: check_host_sync(host, port, max_fail=max_fail, prefer=prefer)
     )
-    _cache[key] = (now, rejected, detail)
+    if not detail.startswith(("error", "start_failed", "no_nodes", "api_temp_disabled")):
+        _cache[key] = (now, rejected, detail)
     if len(_cache) > 5000:
         for k in list(_cache.keys())[:1000]:
             _cache.pop(k, None)
